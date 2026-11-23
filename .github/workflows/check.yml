@@ -1,0 +1,13 @@
+name: check
+on: [push, pull_request]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: syntax
+        run: bash -n server-setup.sh && bash -n install.sh
+      - name: shellcheck
+        run: sudo apt-get -y install shellcheck && shellcheck -S warning server-setup.sh
+      - name: checksum is current
+        run: sha256sum -c server-setup.sh.sha256
