@@ -26,7 +26,7 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
   *) export LC_ALL=C.UTF-8 ;;
 esac
 
-VERSION="2.2.0"
+VERSION="2.6.0"
 LOG="${SERVER_SETUP_LOG:-/var/log/server-setup.log}"
 
 # ---------- Sanity checks ----------
@@ -160,7 +160,7 @@ menu_title() {
   printf '  %s━━%s %s%s%s %s━━%s\n  %s%s%s\n\n' "$MAG" "$RST" "$BOLD" "$WHT" "$*" "$MAG" "$RST" "$DGRY" "$(rep '─' "$(ui_width)")" "$RST"
 }
 # kept for older call sites: same look, with the classic "━━ Title ━━" text
-section() { printf '\n'; menu_title "$*"; }
+section() { printf '\n'; menu_title "$*"; if (( ${SS_DRY:-0} )); then printf '  %s[dry-run]%s nothing is installed or changed; steps are only listed.\n' "${MAG:-}" "${RST:-}"; fi; }
 
 fmt_time() { printf '%02d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
 
@@ -349,6 +349,56 @@ ask_email() {
     if [[ $v =~ $re ]]; then REPLY_EMAIL=$v; return 0; fi
     err "Invalid email address."
   done
+}
+
+# ---------- SSL for a domain OR for this server's IP address ----------
+# Let's Encrypt issues IP address certificates since 2026-01: only the "shortlived" profile (about 6 days), validated over
+# http-01 (port 80) or tls-alpn-01 (port 443); private / reserved addresses and wildcards are refused.
+is_ip_ident() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+ip4_public_ok() {   # canonical dotted quad in a public range
+  local ip=$1 a b c d
+  [[ $ip =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+  a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; c=${BASH_REMATCH[3]}; d=${BASH_REMATCH[4]}
+  (( a <= 255 && b <= 255 && c <= 255 && d <= 255 )) || return 1
+  (( a == 0 || a == 10 || a == 127 || a >= 224 )) && return 1
+  (( a == 100 && b >= 64 && b <= 127 )) && return 1
+  (( a == 169 && b == 254 )) && return 1
+  (( a == 172 && b >= 16 && b <= 31 )) && return 1
+  (( a == 192 && b == 168 )) && return 1
+  (( a == 192 && b == 0 && (c == 0 || c == 2) )) && return 1
+  (( a == 198 && (b == 18 || b == 19) )) && return 1
+  (( a == 198 && b == 51 && c == 100 )) && return 1
+  (( a == 203 && b == 0 && c == 113 )) && return 1
+  return 0
+}
+ssl_ident_ok() { [[ $1 =~ $DOMAIN_RE ]] || ip4_public_ok "$1"; }
+ssl_public_ip() { curl -4 -fsS -m 8 https://api.ipify.org 2>/dev/null || curl -4 -fsS -m 8 https://ifconfig.me 2>/dev/null; }
+
+# ask_ssl_target "domain question" [allow_ip 1|0]   -> REPLY_DOMAIN = a domain name or this server's public IPv4
+ask_ssl_target() {
+  local prompt=$1 allow_ip=${2:-1} ip def v
+  if (( allow_ip )); then
+    local -a items=("A domain name (recommended)" "This server's IP address")
+    local -a descs=("Certificate for a name like panel.example.com; its DNS A record must point to this server" "Let's Encrypt short-lived certificate (about 6 days, renewed every 3-4 days); port 80 must stay free and open")
+    choose "What should the SSL certificate be issued for?" items descs 0
+    if [[ $MENU_SEL == 1 ]]; then
+      def=$(ssl_public_ip)
+      while true; do
+        ask_line "Public IPv4 address of this server${def:+ [$def]}"
+        ip=${REPLY_LINE// /}; ip=${ip:-$def}
+        [[ -n $ip ]] || return 1
+        if ip4_public_ok "$ip"; then break; fi
+        err "That is not a public IPv4 address (Let's Encrypt refuses private and reserved ranges)."
+        confirm "Try again?" 1 || return 1
+      done
+      if ! ip -4 -o addr show 2>/dev/null | grep -qE "inet ${ip//./\\.}/"; then
+        warn "${ip} is not configured on any interface of this machine (a NAT / floating IP). That works only if ports 80 and 443 reach this server."
+      fi
+      REPLY_DOMAIN=$ip
+      return 0
+    fi
+  fi
+  ask_domain "$prompt"
 }
 
 # True if something is listening on TCP port $1
@@ -626,6 +676,7 @@ make_bar() {
 }
 
 run() {
+  if (( ${SS_DRY:-0} )); then dry_step "$@"; return 0; fi
   if (( UI_HEADLESS )); then run_plain "$@"; return; fi
   local msg="$1"; shift
   STEP_CUR=$(( STEP_CUR + 1 ))
@@ -699,6 +750,7 @@ run() {
 }
 
 finish() {
+  if (( ${SS_DRY:-0} )); then printf '\n  %s[dry-run]%s %d step(s) would run. Nothing was changed.\n' "${MAG:-}" "${RST:-}" "$STEP_CUR"; return; fi
   if (( UI_HEADLESS )); then finish_plain "$1"; return; fi
   local rc=$1 el=$(( SECONDS - T_START ))
   printf '\n  %s%s%s\n' "$DGRY" "$(rep '─' "$(ui_width)")" "$RST"
@@ -740,6 +792,65 @@ MAIN_CONF="$SS_ETC/main.conf"
 
 ss_dirs() { mkdir -p "$SS_ETC" "$SS_STATE" && chmod 700 "$SS_ETC" "$SS_STATE"; }
 
+# ---------- DRY RUN (--dry-run) ----------
+#  Preview: every step that goes through run() is only listed, settings are not saved, and the commands that change a
+#  system (apt, systemctl, ufw, docker, sysctl, crontab, git, users, reboot) only print what they would do when a task
+#  calls them outside a step. In the menu only the install-type tasks are open (see DRY_MENU_OK); every other item
+#  changes settings directly and has no preview. Not covered: plain file writes made outside a step (cp, mv, sed -i, >).
+SS_DRY="${SS_DRY:-0}"
+DRY_MENU_OK=" update docker panel nginx sub node domains full check log help display exit dr_doctor chk "
+DRY_CLI_OK=" --status --check-update --check-updates --security-score --exposure --stats --checklist --doctor --list-backups --verify --motd --latency --panel-nodes --fleet-status --traffic --acme-mode --speedtest --reality-check --bedolaga --cabinet "
+dry_say() { printf '  %s[dry-run]%s %s\n' "${MAG:-}" "${RST:-}" "$*" >&2; }
+dry_step() {   # message function [args]   (called by run() instead of running the step)
+  local msg=$1
+  STEP_CUR=$(( STEP_CUR + 1 ))
+  printf '  %s[dry-run]%s [%d/%d] %s  %s(not executed)%s\n' "${MAG:-}" "${RST:-}" "$STEP_CUR" "$STEP_TOTAL" "$msg" "${GRY:-}" "${RST:-}"
+  printf '>>> [dry-run] (%d/%d) %s: %s\n' "$STEP_CUR" "$STEP_TOTAL" "$msg" "${2:-}" >>"$LOG" 2>/dev/null
+  return 0
+}
+dry_verb() { local a; for a in "$@"; do [[ $a == -* ]] || { printf '%s' "$a"; return 0; }; done; }
+dry_has()  { local x=$1 a; shift; for a in "$@"; do [[ $a == "$x" ]] && return 0; done; return 1; }
+dry_read_only() {   # command args -> 0 when the call only reads
+  local c=$1 v a; shift
+  v=$(dry_verb "$@")
+  case $c in
+    systemctl) case $v in start|stop|restart|reload|try-restart|reload-or-restart|enable|disable|mask|unmask|daemon-reload|reset-failed|kill|set-property|edit|link|isolate|preset|revert) return 1 ;; esac; return 0 ;;
+    ufw)       case $v in status|version|show|help|app) return 0 ;; esac; dry_has --version "$@" && return 0; return 1 ;;
+    docker)
+      case $v in
+        ps|inspect|info|version|images|logs|stats|top|events|port|history|diff) return 0 ;;
+        network|volume|container|image|system|node|context) a=$(dry_verb "${@:2}"); case $a in ls|list|inspect|df|ps|show) return 0 ;; esac; return 1 ;;
+        compose) for a in up down start stop restart rm build pull create run exec kill pause unpause push cp scale watch; do dry_has "$a" "$@" && return 1; done; return 0 ;;
+      esac; return 1 ;;
+    apt-get|apt)
+      for a in -s --simulate --just-print --dry-run --recon --no-act -V --version; do dry_has "$a" "$@" && return 0; done
+      case $v in list|show|policy|search|depends|rdepends|showpkg|changelog|madison) return 0 ;; esac; return 1 ;;
+    dpkg) for a in -l -s -S -L -V --list --status --search --listfiles --verify --audit --get-selections --print-architecture --compare-versions; do dry_has "$a" "$@" && return 0; done; return 1 ;;
+    sysctl) for a in "$@"; do case $a in -w|-p|--system|--load|*=*) return 1 ;; esac; done; return 0 ;;
+    crontab) dry_has -l "$@" && return 0; return 1 ;;
+    git) case $v in status|log|rev-parse|describe|ls-remote|diff|show|rev-list|remote) return 0 ;; config) for a in --get --get-all -l --list; do dry_has "$a" "$@" && return 0; done ;; esac; return 1 ;;
+    iptables|ip6tables) for a in -S -L -C -nL -n --list --check; do dry_has "$a" "$@" && return 0; done; return 1 ;;
+  esac
+  return 1
+}
+dry_cmd() {   # command args : print instead of running when the call would change the system
+  local c=$1; shift
+  if dry_read_only "$c" "$@"; then command "$c" "$@"; return; fi
+  dry_say "$c $*"
+  return 0
+}
+dry_on() {
+  SS_DRY=1
+  local c
+  for c in apt-get apt dpkg systemctl ufw docker sysctl crontab git iptables ip6tables useradd usermod userdel groupadd passwd chpasswd reboot shutdown poweroff update-grub; do
+    eval "$c() { dry_cmd $c \"\$@\"; }"
+  done
+  # the "it is running, open https://..." summaries and the log followers describe a finished install: not in a preview
+  for c in full_summary rw_summary rw_follow_logs ng_summary sp_summary rn_summary bb_summary; do
+    declare -F "$c" >/dev/null && eval "$c() { dry_say 'skipped: $c (it describes a finished install)'; return 0; }"
+  done
+}
+
 # ---------- key=value settings (read with sed, never sourced) ----------
 cfg_get() {   # file key [default]
   local v=""
@@ -748,6 +859,7 @@ cfg_get() {   # file key [default]
 }
 cfg_set() {   # file key value
   local f=$1 k=$2 v=$3 tmp
+  (( ${SS_DRY:-0} )) && return 0          # dry run: settings are not saved
   [[ $k =~ ^[a-z0-9_]+$ ]] || return 1
   [[ $v != *$'\n'* ]] || return 1
   mkdir -p "$(dirname "$f")" || return 1
@@ -757,7 +869,7 @@ cfg_set() {   # file key value
   printf '%s=%s\n' "$k" "$v" >> "$tmp"
   mv -f "$tmp" "$f"
 }
-cfg_del() { local f=$1 k=$2; [[ -f $f ]] || return 0; sed -i "/^${k}=/d" "$f"; }
+cfg_del() { local f=$1 k=$2; (( ${SS_DRY:-0} )) && return 0; [[ -f $f ]] || return 0; sed -i "/^${k}=/d" "$f"; }
 
 # ---------- plain (terminal-less) variants of the progress engine ----------
 ui_colors_off() {
@@ -948,6 +1060,10 @@ reg_build() {
 reg_run() {   # id  -> runs the task, then the "press Enter" pause (unless the task returned 99 or asked for none)
   local id=$1 fn=${REG_FN[$1]:-} rc=0
   [[ -n $fn ]] || return 0
+  if (( ${SS_DRY:-0} )) && [[ $DRY_MENU_OK != *" $id "* ]]; then
+    ui_toast warn "Dry run: '${REG_LABEL[$id]:-$id}' changes settings directly and has no preview. Open the install tasks instead."
+    return 0
+  fi
   local t0=$SECONDS
   ui_alt_off                      # tasks print in the normal screen, so their output stays in your scrollback
   "$fn" || rc=$?
@@ -1005,7 +1121,7 @@ cli_help() {
   printf 'Server Setup Toolkit %s\n\nUsage: server-setup [command]\n\n  (no command)      open the interactive menu\n' "$VERSION"
   local c
   for c in "${CLI_ORDER[@]}"; do printf '  %-17s %s\n' "$c" "${CLI_DESC[$c]}"; done
-  printf '  %-17s %s\n  %-17s %s\n' "--version" "print the version" "--help" "this text"
+  printf '  %-17s %s\n  %-17s %s\n  %-17s %s\n' "--dry-run" "preview: nothing is executed (with no command: the menu; or a read-only command)" "--version" "print the version" "--help" "this text"
 }
 cli_main() {
   local cmd=$1; shift
@@ -1015,6 +1131,10 @@ cli_main() {
     -V|--version)       echo "server-setup $VERSION"; return 0 ;;
   esac
   if [[ -z ${CLI_FN[$cmd]:-} ]]; then echo "Unknown command: $cmd" >&2; cli_help >&2; return 2; fi
+  if (( ${SS_DRY:-0} )) && [[ $DRY_CLI_OK != *" $cmd "* ]]; then
+    echo "Dry run: '$cmd' has no preview, so nothing was done. Run it without --dry-run, or open the menu with --dry-run to preview an install task."
+    return 0
+  fi
   ss_dirs
   "${CLI_FN[$cmd]}" "$@"
 }
@@ -2467,6 +2587,7 @@ toolkit_menu() {
 }
 
 register_cli --install      cli_install      "install the command 'server-setup' into the system"
+register_cli --acme-mode cli_acme_mode "how domain certificates are validated: [auto|http|alpn]"
 register_cli --check-update cli_check_update "look for a newer version (installs nothing)"
 register_cli --self-update  cli_self_update  "install the newer version: [--force] [--yes]"
 register_cli --set-update-url cli_set_update_url "save the update URL: --set-update-url https://host/server-setup.sh"
@@ -8035,6 +8156,1515 @@ chk_menu() {
 chk_cli() { chk_print 1 | sed 's/\x1b\[[0-9;]*m//g'; local d t; read -r d t < <(chk_score); echo; echo "core: $d/$t"; }
 #<<END:tune>>
 
+#<<MODULE:bedolaga>>
+# ============================================================
+#  BEDOLAGA · bedolaga-bot (Telegram bot for selling Remnawave subscriptions, with web admin)
+#
+#  The guided install follows the repository's own steps, in this order:
+#    1. git clone <repo> and cd into it
+#    2. mkdir -p ./logs ./data ./data/backups ./data/referral_qr   (+ ./uploads ./locales, the compose file mounts them)
+#       chmod -R 755 ./logs ./data ; chown -R 1000:1000 ...         (the container runs as uid 1000)
+#    3. cp .env.example .env   (never overwrites an existing .env)
+#    4. fill in .env: guided wizard, or any single key by hand (the file has ~500 keys), or your editor
+#    5. docker compose -f docker-compose.local.yml up -d --build    (local compose: Postgres + Redis + bot,
+#       attached to the panel's remnawave-network)
+#    6. docker compose logs -f
+#  Secrets are typed hidden, written to a root-only .env, and never put on a command line.
+# ============================================================
+BB_CONF="${BB_CONF:-$SS_ETC/bedolaga.conf}"
+BB_DEFAULT_DIR="/opt/bedolaga-bot"
+BB_DEFAULT_REPO="https://github.com/shoreshvan/Remnawave-Bot.git"
+BB_DEFAULT_COMPOSE="docker-compose.local.yml"
+BB_BACKUP_DIR="${BB_BACKUP_DIR:-$SS_STATE/bedolaga-backups}"
+BB_CONTAINER="remnawave_bot"
+BB_DB_CONTAINER="remnawave_bot_db"
+bb_cfg()     { cfg_get "$BB_CONF" "$1" "${2:-}"; }
+bb_dir()     { local d; d=$(bb_cfg dir); printf '%s' "${d:-$BB_DEFAULT_DIR}"; }
+bb_repo()    { local d; d=$(bb_cfg repo); printf '%s' "${d:-$BB_DEFAULT_REPO}"; }
+bb_compose() { local d; d=$(bb_cfg compose); printf '%s' "${d:-$BB_DEFAULT_COMPOSE}"; }
+bb_envf()    { printf '%s' "${BB_ENVF_OVR:-$(bb_dir)/.env}"; }
+bb_envx()    { printf '%s/.env.example' "$(bb_dir)"; }
+
+register_module_bedolaga() {
+  register_task "Manage" bedolaga "bedolaga-bot" "Clone, prepare folders, fill .env, start with docker compose;Every .env key by hand, with search and backups;Update, logs, webhook check, backup, remove" bb_menu bb_badge 0
+  register_cli --bedolaga bb_cli_status "bedolaga-bot status"
+}
+bb_installed() { [[ -d $(bb_dir)/.git && -f $(bb_envx) ]]; }
+bb_state() { docker inspect -f '{{.State.Status}}' "$BB_CONTAINER" 2>/dev/null; }
+bb_badge() {
+  bb_installed || { printf '%s○ not installed' "$GRY"; return; }
+  case $(bb_state) in
+    running) printf '%s● running' "$GRN" ;;
+    "")      printf '%s○ installed, not started' "$YEL" ;;
+    *)       printf '%s● %s' "$YEL" "$(bb_state)" ;;
+  esac
+}
+bb_need() { bb_installed && return 0; warn "bedolaga-bot is not installed. Use \"Install (guided)\" first."; return 1; }
+bb_menu() {
+  sub_menu "Manage › bedolaga-bot" \
+    "Status|Containers, web API, missing settings, version|bb_status" \
+    "Install (guided)|Clone, folders and permissions, .env, start|bb_install" \
+    "Settings wizard|Token, admins, webhook, web API, panel connection|bb_configure" \
+    "Edit .env by hand|Any key: set, search, disable, reset, editor, restore|bb_env_menu" \
+    "Start · stop · restart|Rebuild with docker-compose.local.yml, apply .env changes, stop, down|bb_ctl_menu" \
+    "Logs|Follow live or show the last lines|bb_logs_menu" \
+    "Cabinet (web)|Build the web cabinet from source, Nginx site, bot settings|bc_menu|bc_badge" \
+    "Update|git pull and rebuild, with a copy of .env first|bb_update" \
+    "Webhook & reverse proxy|Telegram's view of the webhook, Nginx block, local test|bb_webhook_menu" \
+    "Backup|.env, data folder and a database dump|bb_backup" \
+    "Remove|Stop the containers; the database is kept unless you say so|bb_remove"
+}
+
+# ---------- docker compose helpers ----------
+bb_dc() { ( cd "$(bb_dir)" && docker compose -f "$(bb_compose)" "$@" ); }
+bb_docker_ok() { command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; }
+bb_prereq() {
+  if ! bb_docker_ok; then
+    warn "Docker with the compose plugin is not installed."
+    confirm "Install Docker now?" 1 || return 1
+    task_docker || return 1
+    bb_docker_ok || { err "Docker is still not usable."; return 1; }
+  fi
+  command -v git >/dev/null 2>&1 && return 0
+  need_debian_family "Installing git" || return 1
+  pm_install git >>"$LOG" 2>&1 && command -v git >/dev/null 2>&1
+}
+
+# ---------- validation ----------
+bb_dir_ok()  { [[ $1 =~ ^/[A-Za-z0-9_./-]+$ && $1 != *..* && $1 != / && $1 != /etc* && $1 != /usr* && $1 != /bin* && $1 != /boot* && $1 != /root ]]; }
+bb_repo_ok() { [[ $1 =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+$ ]]; }
+bb_key_ok()  { [[ $1 =~ ^[A-Z][A-Z0-9_]{0,80}$ ]]; }
+bb_val_ok()  { [[ ${#1} -le 2000 && $1 != *$'\n'* && $1 != *$'\r'* ]]; }
+bb_token_ok(){ [[ $1 =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,}$ ]]; }
+bb_ids_ok()  { [[ $1 =~ ^[0-9]+(,[0-9]+)*$ ]]; }
+bb_url_ok()  { [[ $1 =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$ ]]; }
+bb_hook_url_ok() { [[ $1 =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; }
+bb_path_ok() { [[ $1 =~ ^/[A-Za-z0-9_/-]*$ ]]; }
+bb_secret_ok() { [[ $1 =~ ^[A-Za-z0-9_-]{16,256}$ ]]; }
+bb_port_ok() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1024 && 10#$1 <= 65535 )); }
+bb_origins_ok() { [[ $1 == '*' ]] || { local o; for o in ${1//,/ }; do bb_hook_url_ok "$o" || bb_url_ok "$o" || return 1; done; [[ -n $1 ]]; }; }
+bb_is_secret() { [[ $1 =~ (TOKEN|SECRET|PASSWORD|PASSPHRASE|API_KEY|_KEY$|^DATABASE_URL$) ]]; }
+bb_mask() {   # key value -> printable
+  local v=$2
+  [[ -z $v ]] && { printf '(empty)'; return; }
+  if bb_is_secret "$1"; then printf '%s… (%s chars)' "${v:0:3}" "${#v}"; else printf '%s' "$v"; fi
+}
+
+# ---------- .env read / write ----------
+bb_env_get() {   # key [file] -> value of the last active assignment, quotes and trailing comment removed
+  local f=${2:-$(bb_envf)} line v
+  [[ -f $f ]] && bb_key_ok "$1" || return 1
+  line=$(grep -E "^${1}=" "$f" | tail -n 1) || return 1
+  v=${line#*=}
+  case $v in
+    \"*) v=${v#\"}; v=${v%%\"*} ;;
+    \'*) v=${v#\'}; v=${v%%\'*} ;;
+    *)   v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"} ;;
+  esac
+  printf '%s' "$v"
+}
+bb_env_has() { grep -qE "^${1}=" "$(bb_envf)" 2>/dev/null; }
+bb_env_quote() {   # value -> the text to put after KEY=   (compose env_file rules)
+  local v=$1
+  if [[ -z $v || $v =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]]; then printf '%s' "$v"
+  elif [[ $v != *"'"* ]]; then printf "'%s'" "$v"
+  elif [[ $v != *'"'* && $v != *'$'* && $v != *'\'* && $v != *'`'* ]]; then printf '"%s"' "$v"
+  else return 1; fi
+}
+bb_env_backup() {
+  local f; f=$(bb_envf); [[ -f $f ]] || return 1
+  local n="$f.bak-$(date +%Y%m%d-%H%M%S)" i=1
+  while [[ -e $n ]]; do n="$f.bak-$(date +%Y%m%d-%H%M%S)-$i"; i=$((i+1)); done
+  cp -p "$f" "$n" || return 1
+  ls -1t "$f".bak-* 2>/dev/null | tail -n +11 | xargs -r rm -f
+}
+bb_env_write() {   # tmpfile -> replaces .env keeping its mode
+  local f; f=$(bb_envf)
+  chmod --reference="$f" "$1" 2>/dev/null || chmod 600 "$1"
+  mv -f "$1" "$f"
+}
+bb_env_set() {   # key value -> 0 ok, 1 io error, 2 invalid
+  bb_key_ok "$1" && bb_val_ok "$2" || return 2
+  local f q tmp; f=$(bb_envf); [[ -f $f ]] || return 1
+  q=$(bb_env_quote "$2") || return 2
+  tmp=$(mktemp "$f.XXXXXX") || return 1
+  K=$1 Q=$q awk '
+    { L[NR] = $0 }
+    END {
+      k = ENVIRON["K"]; q = ENVIRON["Q"]; act = 0; com = 0
+      for (i = 1; i <= NR; i++) {
+        if (L[i] ~ ("^" k "=")) { if (!act) act = i; else drop[i] = 1 }
+        else if (!com && L[i] ~ ("^#[ \t]*" k "=")) com = i
+      }
+      for (i = 1; i <= NR; i++) {
+        if (drop[i]) continue
+        if (i == act) { print k "=" q; continue }
+        print L[i]
+        if (!act && i == com) print k "=" q
+      }
+      if (!act && !com) print k "=" q
+    }' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+  bb_env_write "$tmp" || return 1
+  [[ $(bb_env_get "$1") == "$2" ]]
+}
+bb_env_disable() {   # key -> comments the active line(s) out (the key falls back to the default)
+  bb_key_ok "$1" || return 2
+  bb_env_has "$1" || return 3
+  local f tmp; f=$(bb_envf); tmp=$(mktemp "$f.XXXXXX") || return 1
+  K=$1 awk '{ if ($0 ~ ("^" ENVIRON["K"] "=")) print "# " $0; else print }' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+  bb_env_write "$tmp"
+}
+bb_env_reset() {   # key -> value from .env.example, or disabled when the example only has it commented
+  bb_key_ok "$1" || return 2
+  local x=$(bb_envx)
+  if grep -qE "^$1=" "$x" 2>/dev/null; then bb_env_set "$1" "$(bb_env_get "$1" "$x")"
+  else bb_env_disable "$1"; local rc=$?; (( rc == 3 )) && return 0; return $rc; fi
+}
+bb_env_active() { grep -E '^[A-Z][A-Z0-9_]*=' "$(bb_envf)" 2>/dev/null; }
+bb_env_search() {   # word -> matching lines of .env.example with the comment line above
+  local re='^[A-Za-z0-9_ .-]+$'
+  [[ -n $1 && $1 =~ $re ]] || return 2
+  local out; out=$(grep -n -i -B1 -- "$1" "$(bb_envx)" | grep -vE '^--$' | cut -c1-200)
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# ---------- install ----------
+bb_clone() {
+  local d r; d=$(bb_dir); r=$(bb_repo)
+  if [[ -d $d/.git ]]; then echo "already cloned: $d"; return 0; fi
+  if [[ -e $d ]] && [[ -n $(ls -A "$d" 2>/dev/null) ]]; then echo "$d exists and is not empty"; return 1; fi
+  mkdir -p "$(dirname "$d")" && git clone "$r" "$d"
+}
+bb_prepare_dirs() {
+  local d; d=$(bb_dir); cd "$d" || return 1
+  mkdir -p ./logs ./data ./data/backups ./data/referral_qr ./uploads ./locales || return 1
+  chmod -R 755 ./logs ./data || return 1
+  chown -R 1000:1000 ./logs ./data ./uploads ./locales
+}
+bb_make_env() {
+  local d; d=$(bb_dir); cd "$d" || return 1
+  [[ -f .env.example ]] || { echo ".env.example is missing in $d"; return 1; }
+  if [[ -f .env ]]; then echo ".env already exists, kept"; chmod 600 .env; return 0; fi
+  cp .env.example .env && chmod 600 .env
+}
+bb_install() {
+  section "Install bedolaga-bot"
+  info "Steps: clone → create folders and permissions → .env → fill it in → docker compose up → logs."
+  bb_prereq || return 1
+  local d r; d=$(bb_dir); r=$(bb_repo)
+  ask_line "Install folder [$d]"; [[ -n $REPLY_LINE ]] && d=${REPLY_LINE// /}
+  bb_dir_ok "$d" || { err "That folder is not allowed. Use a path like /opt/bedolaga-bot."; return 1; }
+  ask_line "Repository [$r]"; [[ -n $REPLY_LINE ]] && r=${REPLY_LINE// /}
+  bb_repo_ok "$r" || { err "Not a valid https:// repository URL."; return 1; }
+  confirm "Clone $r into $d?" 1 || { info "Cancelled."; return 0; }
+  ss_dirs; cfg_set "$BB_CONF" dir "$d"; cfg_set "$BB_CONF" repo "$r"
+  steps_begin 3
+  run "Cloning the repository"                  bb_clone        || { finish 1; return 1; }
+  run "Creating folders and setting permissions" bb_prepare_dirs || { finish 1; return 1; }
+  run "Creating .env from .env.example"         bb_make_env     || { finish 1; return 1; }
+  finish 0
+  [[ -f $d/$(bb_compose) ]] || { err "$(bb_compose) is missing in the repository; set another compose file in the Start menu."; return 1; }
+  echo
+  info "Now the settings. You can skip the wizard and edit .env later (Edit .env by hand)."
+  confirm "Fill in the settings now?" 1 && bb_configure
+  echo
+  if bb_ready_to_start; then confirm "Start the bot now (docker compose -f $(bb_compose) up -d --build)?" 1 && { bb_up && bb_after_start; }
+  else warn "Some required settings are still missing (see Status). Start it from Start · stop · restart when they are set."; fi
+}
+bb_after_start() {
+  info "Follow the logs with: Manage › bedolaga-bot › Logs   (or: cd $(bb_dir) && docker compose -f $(bb_compose) logs -f)"
+  confirm "Show the logs now?" 1 && bb_follow
+  return 0
+}
+
+# ---------- settings wizard ----------
+bb_ask() {   # key label validator [secret] -> sets BB_ANS ("" = keep); returns 1 to skip
+  local key=$1 label=$2 val=$3 secret=${4:-0} cur ans
+  cur=$(bb_env_get "$key"); BB_ANS=""
+  while :; do
+    if (( secret )); then
+      ask_secret "$label${cur:+ [Enter keeps the current value]}"; ans=$REPLY_SECRET
+    else
+      ask_line "$label${cur:+ [$cur]}"; ans=$REPLY_LINE; ans=${ans// /}
+    fi
+    [[ -n $ans ]] || return 0
+    if "$val" "$ans"; then BB_ANS=$ans; return 0; fi
+    err "That value is not valid for $key."
+    confirm "Try again?" 1 || return 0
+  done
+}
+bb_put() {   # key value label
+  [[ -n $2 ]] || return 0
+  bb_env_set "$1" "$2"; case $? in 0) ok "$1 saved" ;; 2) err "$1: value rejected" ;; *) err "$1: could not write .env" ;; esac
+}
+bb_configure() {
+  section "bedolaga-bot settings"
+  bb_need || return 1
+  [[ -f $(bb_envf) ]] || { err ".env does not exist yet. Run the guided install."; return 1; }
+  info "Press Enter to keep the current value. Secrets are typed hidden. Every change goes into $(bb_envf) after a backup."
+  bb_env_backup >/dev/null
+  local mode cur
+  echo; printf '  %sTelegram%s\n' "$BOLD" "$RST"
+  bb_ask BOT_TOKEN "Bot token from @BotFather" bb_token_ok 1; bb_put BOT_TOKEN "$BB_ANS"
+  bb_ask ADMIN_IDS "Admin Telegram IDs (comma separated, e.g. 123456789,987654321)" bb_ids_ok; bb_put ADMIN_IDS "${BB_ANS//[[:space:]]/}"
+  echo; printf '  %sHow the bot receives updates%s\n' "$BOLD" "$RST"
+  local -a mi=("webhook" "polling") md=("Telegram calls your domain (needs a public https URL and a reverse proxy)" "The bot asks Telegram for updates (no domain needed)")
+  cur=$(bb_env_get BOT_RUN_MODE); cur=${cur%%[[:space:]]*}
+  choose "Run mode (now: ${cur:-unset})" mi md 0
+  mode=${mi[$MENU_SEL]}; bb_put BOT_RUN_MODE "$mode"
+  if [[ $mode == webhook ]]; then
+    bb_ask WEBHOOK_URL "Public webhook address, https only, no path (e.g. https://hooks.example.com)" bb_hook_url_ok; bb_put WEBHOOK_URL "$BB_ANS"
+    bb_ask WEBHOOK_PATH "Webhook path [/webhook]" bb_path_ok; bb_put WEBHOOK_PATH "$BB_ANS"
+    [[ -n $(bb_env_get WEBHOOK_PATH) ]] || bb_put WEBHOOK_PATH /webhook
+    if [[ -z $(bb_env_get WEBHOOK_SECRET_TOKEN) ]] || confirm "Create a new random webhook secret token?" 0; then
+      bb_put WEBHOOK_SECRET_TOKEN "$(rand_hex 24)"
+    fi
+  fi
+  echo; printf '  %sWeb API (also serves the webhook)%s\n' "$BOLD" "$RST"
+  local -a ei=("true" "false") ed=("Needed for webhook mode, the mini app and the admin panel" "Off")
+  choose "WEB_API_ENABLED (now: $(bb_env_get WEB_API_ENABLED))" ei ed 0
+  bb_put WEB_API_ENABLED "${ei[$MENU_SEL]}"
+  if [[ ${ei[$MENU_SEL]} == true ]]; then
+    bb_ask WEB_API_PORT "Web API port, 1024-65535 [8080]" bb_port_ok; bb_put WEB_API_PORT "$BB_ANS"
+    bb_ask WEB_API_ALLOWED_ORIGINS "Allowed origins (comma separated https URLs, or *)" bb_origins_ok; bb_put WEB_API_ALLOWED_ORIGINS "$BB_ANS"
+    if [[ -z $(bb_env_get WEB_API_DEFAULT_TOKEN) ]] || confirm "Create a new random web API token?" 0; then
+      bb_put WEB_API_DEFAULT_TOKEN "$(rand_hex 24)"
+    fi
+    [[ $(bb_env_get WEB_API_BIND) == 0.0.0.0 ]] && warn "WEB_API_BIND is 0.0.0.0: Docker publishes the port to the internet and UFW does NOT block it. Keep 127.0.0.1 and use the reverse proxy."
+  fi
+  echo; printf '  %sRemnawave panel%s\n' "$BOLD" "$RST"
+  bb_ask REMNAWAVE_API_URL "Panel address (e.g. https://panel.example.com)" bb_url_ok; bb_put REMNAWAVE_API_URL "$BB_ANS"
+  bb_ask REMNAWAVE_API_KEY "Panel API token (Panel › Settings › API tokens)" bb_secret_ok 1; bb_put REMNAWAVE_API_KEY "$BB_ANS"
+  echo; bb_summary
+  bb_issues
+}
+bb_summary() {
+  local k v; printf '  %sCurrent values%s\n' "$BOLD" "$RST"
+  for k in BOT_TOKEN ADMIN_IDS BOT_RUN_MODE WEBHOOK_URL WEBHOOK_PATH WEBHOOK_SECRET_TOKEN WEB_API_ENABLED WEB_API_PORT WEB_API_BIND WEB_API_ALLOWED_ORIGINS WEB_API_DEFAULT_TOKEN REMNAWAVE_API_URL REMNAWAVE_API_KEY; do
+    v=$(bb_env_get "$k"); printf '    %-26s %s\n' "$k" "$(bb_mask "$k" "$v")"
+  done
+}
+bb_issues() {   # prints problems; rc 0 = none
+  local n=0 m v
+  v=$(bb_env_get BOT_TOKEN);  bb_token_ok "$v" || { warn "BOT_TOKEN is not set"; n=$((n+1)); }
+  v=$(bb_env_get ADMIN_IDS);  bb_ids_ok "$v"   || { warn "ADMIN_IDS is not set"; n=$((n+1)); }
+  v=$(bb_env_get REMNAWAVE_API_URL); { [[ -n $v && $v != *panel.example.com* ]] && bb_url_ok "$v"; } || { warn "REMNAWAVE_API_URL is still the example"; n=$((n+1)); }
+  v=$(bb_env_get REMNAWAVE_API_KEY); { [[ -n $v && $v != your_api_key_here ]]; } || { warn "REMNAWAVE_API_KEY is not set"; n=$((n+1)); }
+  m=$(bb_env_get BOT_RUN_MODE); m=${m%%[[:space:]]*}
+  if [[ $m == webhook ]]; then
+    v=$(bb_env_get WEBHOOK_URL); bb_hook_url_ok "$v" || { warn "BOT_RUN_MODE=webhook but WEBHOOK_URL is not a valid https address"; n=$((n+1)); }
+    [[ $(bb_env_get WEB_API_ENABLED) == true ]] || { warn "Webhook mode needs WEB_API_ENABLED=true"; n=$((n+1)); }
+    [[ -n $(bb_env_get WEBHOOK_SECRET_TOKEN) ]] || { warn "WEBHOOK_SECRET_TOKEN is empty (anyone could post fake updates)"; n=$((n+1)); }
+  fi
+  [[ $(bb_env_get WEB_API_ENABLED) == true && -z $(bb_env_get WEB_API_DEFAULT_TOKEN) ]] && { warn "WEB_API_DEFAULT_TOKEN is empty"; n=$((n+1)); }
+  [[ $(bb_env_get WEB_API_BIND) == 0.0.0.0 ]] && { warn "WEB_API_BIND=0.0.0.0 publishes the port to the internet; UFW cannot block it"; n=$((n+1)); }
+  (( n == 0 )) && { ok "No missing or risky settings found."; return 0; }
+  return 1
+}
+bb_ready_to_start() { bb_issues >/dev/null 2>&1; }
+
+# ---------- .env by hand ----------
+bb_env_menu() {
+  section "bedolaga-bot .env"
+  bb_need || return 1
+  [[ -f $(bb_envf) ]] || { err ".env does not exist yet. Run the guided install."; return 1; }
+  info "$(bb_envf): $(bb_env_active | wc -l) active keys. The example file lists about $(grep -cE '^#?[[:space:]]*[A-Z][A-Z0-9_]*=' "$(bb_envx)") keys."
+  local -a items=("Set a key" "Search the example file" "Show active keys" "Disable a key" "Reset a key to the example" "Open in an editor" "Restore a backup" "Back")
+  local -a descs=("Type the key and its value" "Find a key by a word, with the comment above it" "Everything that is set now (secrets masked)" "Comment it out so the default applies" "Take the value from .env.example" "nano, or vi when nano is missing; checked afterwards" "Go back to an earlier copy of .env" "Return")
+  choose "What do you want to do?" items descs 0
+  local k v rc
+  case $MENU_SEL in
+    0) ask_line "Key (e.g. SUPPORT_USERNAME)"; k=${REPLY_LINE// /}; k=${k^^}
+       bb_key_ok "$k" || { err "A key is capital letters, digits and _."; return 1; }
+       if ! bb_env_has "$k" && ! grep -qE "^#?[[:space:]]*$k=" "$(bb_envx)"; then warn "$k is not in .env.example; the bot may ignore it."; confirm "Set it anyway?" 0 || return 0; fi
+       info "Now: $(bb_mask "$k" "$(bb_env_get "$k")")"
+       if bb_is_secret "$k"; then ask_secret "New value for $k"; v=$REPLY_SECRET; else ask_line "New value for $k"; v=$REPLY_LINE; fi
+       [[ -n $v ]] || { info "Kept."; return 0; }
+       bb_env_backup >/dev/null; bb_env_set "$k" "$v"; rc=$?
+       case $rc in 0) ok "$k saved." ;; 2) err "That value cannot be written safely (quotes, \$ or line breaks)." ; return 1 ;; *) err "Could not write .env."; return 1 ;; esac
+       info "Apply it with: Start · stop · restart › Apply .env changes (a plain restart does not re-read .env)." ;;
+    1) ask_line "Word to search for"; v=$REPLY_LINE
+       k=$(bb_env_search "$v"); rc=$?
+       case $rc in 0) printf '%s\n' "$k" | sed 's/^/    /' ;; 1) info "Nothing found." ;; *) err "Use letters, digits, space . _ -"; return 1 ;; esac ;;
+    2) bb_env_active | while IFS= read -r l; do k=${l%%=*}; printf '    %-34s %s\n' "$k" "$(bb_mask "$k" "$(bb_env_get "$k")")"; done ;;
+    3) ask_line "Key to disable"; k=${REPLY_LINE// /}; k=${k^^}; bb_env_backup >/dev/null
+       bb_env_disable "$k"; case $? in 0) ok "$k disabled (commented out)." ;; 3) info "$k is not active." ;; *) err "Invalid key."; return 1 ;; esac ;;
+    4) ask_line "Key to reset"; k=${REPLY_LINE// /}; k=${k^^}; bb_env_backup >/dev/null
+       bb_env_reset "$k" && ok "$k reset." || { err "Could not reset $k."; return 1; } ;;
+    5) bb_edit ;;
+    6) bb_restore ;;
+  esac
+}
+bb_edit() {
+  local ed; for ed in "${EDITOR:-}" nano vi; do [[ -n $ed ]] && command -v "$ed" >/dev/null 2>&1 && break; ed=""; done
+  [[ -n $ed ]] || { err "No editor found (nano or vi)."; return 1; }
+  bb_env_backup >/dev/null
+  "$ed" "$(bb_envf)"
+  chmod 600 "$(bb_envf)"
+  local bad; bad=$(grep -nvE '^([A-Z][A-Z0-9_]*=.*|[[:space:]]*#.*|[[:space:]]*)$' "$(bb_envf)" | head -n 5)
+  if [[ -n $bad ]]; then warn "These lines are not KEY=value or comments; compose may refuse the file:"; printf '    %s\n' "$bad"; return 1; fi
+  ok ".env looks valid."; bb_issues
+}
+bb_restore() {
+  local -a files=(); mapfile -t files < <(ls -1t "$(bb_envf)".bak-* 2>/dev/null | head -n 10)
+  (( ${#files[@]} )) || { info "No backups of .env yet."; return 0; }
+  local -a items=() descs=(); local f
+  for f in "${files[@]}"; do items+=("${f##*.bak-}"); descs+=("Restore this copy"); done
+  items+=("Back"); descs+=("Return")
+  choose "Which copy?" items descs 0
+  (( MENU_SEL < ${#files[@]} )) || return 0
+  confirm "Replace the current .env with the copy from ${items[$MENU_SEL]}? The current one is saved first." 0 || return 0
+  local keep; keep=$(mktemp "$(bb_envf).XXXXXX") || return 1
+  cp -p "${files[$MENU_SEL]}" "$keep" || { rm -f "$keep"; return 1; }
+  bb_env_backup >/dev/null; bb_env_write "$keep" && ok "Restored."
+}
+
+# ---------- run / stop / logs ----------
+bb_up() {
+  bb_docker_ok || { err "Docker is not available."; return 1; }
+  [[ -f $(bb_dir)/$(bb_compose) ]] || { err "$(bb_compose) not found in $(bb_dir)."; return 1; }
+  steps_begin 1
+  run "docker compose -f $(bb_compose) up -d --build" bb_dc up -d --build; local rc=$?
+  finish $rc
+  (( rc == 0 )) && { sleep "${BB_WAIT:-3}"; ok "Container state: $(bb_state | sed 's/^$/not found/')"; }
+  return $rc
+}
+bb_ctl_menu() {
+  section "bedolaga-bot start · stop"
+  bb_need || return 1
+  local -a items=("Build and start" "Restart" "Apply .env changes" "Stop" "Down (remove containers, keep data)" "Compose file" "Back")
+  local -a descs=("docker compose -f $(bb_compose) up -d --build" "docker compose restart (does NOT re-read .env)" "Recreate the bot container so it reads .env again" "Stop without removing" "docker compose down; volumes stay" "Now: $(bb_compose)  (docker-compose.local.yml or docker-compose.yml)" "Return")
+  choose "What do you want to do?" items descs 0
+  local f
+  case $MENU_SEL in
+    0) bb_up && bb_after_start ;;
+    1) steps_begin 1; run "Restarting" bb_dc restart; finish $? ;;
+    2) bb_apply ;;
+    3) steps_begin 1; run "Stopping" bb_dc stop; finish $? ;;
+    4) confirm "Remove the containers? The database and files are kept." 0 || return 0; steps_begin 1; run "Removing the containers" bb_dc down; finish $? ;;
+    5) ask_line "Compose file name in $(bb_dir) [$(bb_compose)]"; f=${REPLY_LINE// /}; [[ -n $f ]] || return 0
+       [[ $f =~ ^docker-compose[A-Za-z0-9._-]*\.ya?ml$ && -f $(bb_dir)/$f ]] || { err "That file is not in $(bb_dir)."; return 1; }
+       cfg_set "$BB_CONF" compose "$f"; ok "Using $f." ;;
+  esac
+}
+bb_apply() {   # compose reads env_file only when a container is created, so "restart" would keep the old values
+  bb_docker_ok || { err "Docker is not available."; return 1; }
+  steps_begin 1
+  run "Recreating the bot container (docker compose up -d --force-recreate bot)" bb_dc up -d --force-recreate bot; local rc=$?
+  finish $rc
+  (( rc == 0 )) && { sleep "${BB_WAIT:-3}"; ok "Container state: $(bb_state | sed 's/^$/not found/')"; }
+  return $rc
+}
+bb_follow() {
+  printf '\n  %sFollowing logs, press Ctrl+C to stop and return to the menu.%s\n\n' "$GRY" "$RST"
+  trap ':' INT
+  bb_dc logs -f -t --tail 100
+  trap on_int INT
+}
+bb_logs_menu() {
+  section "bedolaga-bot logs"
+  bb_need || return 1
+  local -a items=("Follow live" "Last 200 lines" "Bot only, last 200" "Back") descs=("docker compose logs -f" "All services" "Just the bot container" "Return")
+  choose "What do you want to do?" items descs 0
+  local tmp
+  case $MENU_SEL in
+    0) bb_follow ;;
+    1) tmp=$(mktemp); bb_dc logs --no-color --tail 200 > "$tmp" 2>&1; ui_view_file "bedolaga-bot logs" "$tmp"; rm -f "$tmp" ;;
+    2) tmp=$(mktemp); bb_dc logs --no-color --tail 200 bot > "$tmp" 2>&1; ui_view_file "bedolaga-bot logs (bot)" "$tmp"; rm -f "$tmp" ;;
+  esac
+}
+
+# ---------- status ----------
+bb_status() {
+  section "bedolaga-bot status"
+  bb_need || return 1
+  local d; d=$(bb_dir)
+  printf '  Folder    %s\n  Compose   %s\n  Repo      %s\n' "$d" "$(bb_compose)" "$(git -C "$d" remote get-url origin 2>/dev/null)"
+  printf '  Version   %s (%s)\n' "$(git -C "$d" describe --tags --always 2>/dev/null)" "$(git -C "$d" log -1 --format=%cs 2>/dev/null)"
+  echo
+  if bb_docker_ok; then bb_dc ps -a 2>&1 | sed 's/^/    /' | head -n 12; else warn "Docker is not available."; fi
+  echo
+  bb_health
+  echo
+  bb_issues
+}
+bb_health() {   # asks the web API on this machine (the compose file binds it to 127.0.0.1)
+  local port tok bind code
+  [[ $(bb_env_get WEB_API_ENABLED) == true ]] || { info "Web API is off (WEB_API_ENABLED is not true)."; return 0; }
+  port=$(bb_env_get WEB_API_PORT); port=${port:-8080}; tok=$(bb_env_get WEB_API_DEFAULT_TOKEN); bind=$(bb_env_get WEB_API_BIND); bind=${bind:-127.0.0.1}
+  [[ $bind == 0.0.0.0 ]] && bind=127.0.0.1
+  code=$(printf 'header = "X-API-Key: %s"\n' "$tok" | curl -K - -sS -m 6 -o /dev/null -w '%{http_code}' "http://$bind:$port/health" 2>/dev/null)
+  case $code in 200) ok "Web API answers on $bind:$port (/health 200)." ;; 000|"") err "Web API does not answer on $bind:$port. Is the bot running? See the logs." ;; *) warn "Web API answered HTTP $code on $bind:$port." ;; esac
+}
+bb_cli_status() { bb_status 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+
+# ---------- update ----------
+bb_pg_note() {   # the repo's compose refuses to start on a PostgreSQL 15 volume without make pg-upgrade
+  local v; v=$(docker volume ls -q 2>/dev/null)
+  grep -qE '(^|_)postgres_data$' <<<"$v" && ! grep -qE '(^|_)postgres18_data$' <<<"$v" || return 0
+  warn "An old PostgreSQL 15 volume was found and no PostgreSQL 18 volume. Before starting the new version run:"
+  printf '    cd %s && make pg-upgrade\n' "$(bb_dir)"
+  return 1
+}
+bb_update() {
+  section "Update bedolaga-bot"
+  bb_need || return 1
+  local d n; d=$(bb_dir)
+  git -C "$d" fetch --quiet origin >>"$LOG" 2>&1 || { err "git fetch failed (see $LOG)."; return 1; }
+  n=$(git -C "$d" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
+  if [[ ${n:-0} == 0 ]]; then ok "Already up to date ($(git -C "$d" describe --tags --always))."; return 0; fi
+  info "$n new commit(s):"; git -C "$d" log --oneline 'HEAD..@{u}' | head -n 15 | sed 's/^/    /'
+  git -C "$d" diff --quiet HEAD -- 2>/dev/null || warn "Tracked files were changed locally; the update may refuse. Your .env is not tracked, so it is safe."
+  bb_pg_note || { confirm "Continue anyway?" 0 || return 0; }
+  confirm "Update now (git pull, then rebuild)? A copy of .env is made first." 1 || { info "Cancelled."; return 0; }
+  bb_env_backup >/dev/null
+  steps_begin 2
+  run "git pull --ff-only" git -C "$d" pull --ff-only || { finish 1; err "The pull failed. Local changes or a diverged branch? Nothing was rebuilt."; return 1; }
+  run "Rebuilding and restarting" bb_dc up -d --build || { finish 1; return 1; }
+  finish 0
+  ok "Now at $(git -C "$d" describe --tags --always). Check the logs for migration messages."
+}
+
+# ---------- webhook & reverse proxy ----------
+bb_tg_call() {   # method -> JSON (the token travels through curl's stdin config, not the command line)
+  local tok; tok=$(bb_env_get BOT_TOKEN); bb_token_ok "$tok" || return 1
+  printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$tok" "$1" | curl -K - -sS -m 15 2>/dev/null
+}
+bb_webhook_info() {
+  local j; j=$(bb_tg_call getWebhookInfo) || { err "BOT_TOKEN is not set or invalid."; return 1; }
+  [[ -n $j ]] || { err "Telegram did not answer (network, or a blocked api.telegram.org)."; return 1; }
+  grep -q '"ok":true' <<<"$j" || { err "Telegram refused the request (wrong token?)."; return 1; }
+  local u p e
+  u=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' <<<"$j"); p=$(sed -n 's/.*"pending_update_count":\([0-9]*\).*/\1/p' <<<"$j"); e=$(sed -n 's/.*"last_error_message":"\([^"]*\)".*/\1/p' <<<"$j")
+  printf '  Webhook URL      %s\n  Pending updates  %s\n  Last error       %s\n' "${u:-(none registered)}" "${p:-0}" "${e:-none}"
+  local want m; m=$(bb_env_get BOT_RUN_MODE); m=${m%%[[:space:]]*}
+  want="$(bb_env_get WEBHOOK_URL)$(bb_env_get WEBHOOK_PATH)"
+  if [[ $m == webhook ]]; then
+    [[ -z $u ]] && warn "Webhook mode, but Telegram has no webhook registered. The bot registers it when it starts: check the logs."
+    [[ -n $u && $u != "$want" ]] && warn "Telegram has $u but .env says $want."
+    [[ -n $e ]] && warn "Telegram could not deliver: $e (usually the reverse proxy or the certificate)."
+  fi
+  return 0
+}
+bb_proxy_block() {
+  local host port path
+  host=$(bb_env_get WEBHOOK_URL); host=${host#https://}; host=${host%%:*}; host=${host:-hooks.example.com}
+  port=$(bb_env_get WEB_API_PORT); port=${port:-8080}
+  cat <<EOF
+    # Add to the Nginx that already runs for the panel (it is on the same Docker network as the bot):
+    server {
+        server_name ${host};
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        http2 on;
+
+        location / {
+            proxy_http_version 1.1;
+            proxy_pass http://${BB_CONTAINER}:${port};
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+        }
+        # + the same ssl_certificate lines as your other server blocks, with a certificate for ${host}
+    }
+EOF
+}
+bb_webhook_menu() {
+  section "bedolaga-bot webhook & reverse proxy"
+  bb_need || return 1
+  local -a items=("What Telegram sees" "Nginx block to copy" "Create the Nginx site for me" "Test the local web API" "Back")
+  local -a descs=("getWebhookInfo: registered URL, pending updates, last error" "A server block for your webhook domain" "Certificate + server block in the panel's Nginx, tested before it goes live" "/health on 127.0.0.1" "Return")
+  choose "What do you want to do?" items descs 0
+  case $MENU_SEL in
+    0) bb_webhook_info ;;
+    1) bb_proxy_block
+       info "The bot's port is published on 127.0.0.1 only. The panel's Nginx reaches it as ${BB_CONTAINER}:PORT through the shared remnawave-network (the local compose file attaches the bot to it)."
+       info "Issue a certificate for the webhook domain first (Remnawave › Domains & SSL); the domain's DNS must point to this server." ;;
+    2) bc_hooks_site ;;
+    3) bb_health ;;
+  esac
+}
+
+# ---------- backup / remove ----------
+bb_db_dump() {   # file
+  local u db; u=$(bb_env_get POSTGRES_USER); u=${u:-remnawave_user}; db=$(bb_env_get POSTGRES_DB); db=${db:-remnawave_bot}
+  docker exec "$BB_DB_CONTAINER" pg_dump -U "$u" "$db" 2>>"$LOG" | gzip > "$1" && [[ -s $1 ]] && (( ${PIPESTATUS[0]} == 0 ))
+}
+bb_backup() {
+  section "bedolaga-bot backup"
+  bb_need || return 1
+  local ts out dump d; ts=$(date +%Y%m%d-%H%M%S); d=$(bb_dir)
+  mkdir -p "$BB_BACKUP_DIR" && chmod 700 "$BB_BACKUP_DIR"
+  out="$BB_BACKUP_DIR/bedolaga-files-$ts.tar.gz"; dump="$BB_BACKUP_DIR/bedolaga-db-$ts.sql.gz"
+  ( umask 077; tar -czf "$out" -C "$d" .env data uploads locales 2>>"$LOG" ) && ok "Files: $out" || { err "tar failed (see $LOG)."; return 1; }
+  if [[ $(bb_state) == running || -n $(docker ps -q -f "name=$BB_DB_CONTAINER" 2>/dev/null) ]]; then
+    ( umask 077; bb_db_dump "$dump" ) && ok "Database: $dump" || { rm -f "$dump"; warn "Database dump failed (see $LOG)."; }
+  else warn "The database container is not running; only files were saved."; fi
+  info "The archive contains .env with your tokens: keep it private. Restore = unpack over the folder and 'gunzip -c dump | docker exec -i $BB_DB_CONTAINER psql -U USER DB'."
+}
+bb_remove() {
+  section "Remove bedolaga-bot"
+  bb_need || return 1
+  warn "This stops and removes the bot's containers."
+  confirm "Remove the containers?" 0 || { info "Cancelled."; return 0; }
+  steps_begin 1; run "docker compose down" bb_dc down; finish $? || return 1
+  info "The database volume and the folder $(bb_dir) were kept. Start again any time."
+  confirm "Also delete the database and Redis volumes (all bot data, cannot be undone)?" 0 || return 0
+  ask_line "Type DELETE to confirm"
+  [[ $REPLY_LINE == DELETE ]] || { info "Cancelled; volumes kept."; return 0; }
+  steps_begin 1; run "docker compose down -v" bb_dc down -v; finish $?
+}
+#<<END:bedolaga>>
+
+#<<MODULE:bbcab>>
+# ============================================================
+#  BBCAB · Bedolaga web cabinet (React front end for bedolaga-bot) + Nginx sites for the bot
+#
+#  Follows the cabinet repository's own instructions, "Option B: build from source":
+#    1. bot .env: CABINET_ENABLED=true, CABINET_JWT_SECRET, CABINET_ALLOWED_ORIGINS   (then the bot is recreated)
+#    2. git clone <cabinet repo>; cp .env.example .env; set VITE_API_URL / VITE_TELEGRAM_BOT_USERNAME /
+#       VITE_APP_NAME / VITE_APP_LOGO
+#    3. docker compose build cabinet-frontend / create / docker cp .../html/. ./cabinet-dist/ / rm -sf
+#    4. copy cabinet-dist to /srv/cabinet
+#    5. reverse proxy: /api/* -> remnawave_bot:PORT (prefix removed), everything else -> static files, SPA fallback
+#  Everything runs on ONE server: the panel's Nginx container (remnawave-nginx) serves the cabinet and the bot's
+#  webhook domain, and reaches the bot through the shared Docker network remnawave-network.
+#  The Nginx edits are marked blocks, snapshotted first, tested in a throw-away container, undone on failure,
+#  and put back when the Nginx task rewrites its files.
+# ============================================================
+BC_DEFAULT_DIR="/opt/bedolaga-cabinet"
+BC_DEFAULT_REPO="https://github.com/BEDOLAGA-DEV/bedolaga-cabinet.git"
+BC_DEFAULT_WEB="/srv/cabinet"
+BC_CONTAINER="cabinet_frontend"
+BC_NAMES="cabinet hooks"
+bc_cfg()  { cfg_get "$BB_CONF" "$1" "${2:-}"; }
+bc_dir()  { local d; d=$(bc_cfg cab_dir);  printf '%s' "${d:-$BC_DEFAULT_DIR}"; }
+bc_repo() { local d; d=$(bc_cfg cab_repo); printf '%s' "${d:-$BC_DEFAULT_REPO}"; }
+bc_web()  { local d; d=$(bc_cfg cab_web);  printf '%s' "${d:-$BC_DEFAULT_WEB}"; }
+bc_domain() { bc_cfg cabinet_domain; }
+bc_envf() { printf '%s/.env' "$(bc_dir)"; }
+bc_installed() { [[ -d $(bc_dir)/.git ]]; }
+bc_published() { [[ -s $(bc_web)/index.html ]]; }
+bc_env_get() { bb_env_get "$1" "$(bc_envf)"; }
+bc_env_set() { BB_ENVF_OVR="$(bc_envf)" bb_env_set "$1" "$2"; }
+bc_dcx() { ( cd "$(bc_dir)" && docker compose "$@" ); }
+
+register_module_bbcab() {
+  register_cli --cabinet bc_cli_status "bedolaga web cabinet status"
+}
+bc_vhost_on() { grep -qF "# >>> server-setup bedolaga $1 >>>" "$NG_DIR/nginx.conf" 2>/dev/null; }
+bc_badge() {
+  if bc_published && bc_vhost_on cabinet; then printf '%s● served' "$GRN"
+  elif bc_published; then printf '%s● built, no site' "$YEL"
+  else printf '%s○ not installed' "$GRY"; fi
+}
+bc_menu() {
+  sub_menu "Manage › bedolaga-bot › Cabinet" \
+    "Status|Files, domain, Nginx site, bot settings, live check|bc_status" \
+    "Install (guided)|Build from source (option B), publish, Nginx site, bot settings|bc_install" \
+    "Update & rebuild|git pull and rebuild, or rebuild only|bc_update" \
+    "Branding & bot username|VITE_* values, then rebuild|bc_brand" \
+    "Nginx site & SSL|Domain, certificate and server block in the panel's Nginx|bc_site" \
+    "Bot settings|CABINET_* in the bot's .env, new JWT secret|bc_bot_menu" \
+    "Remove|Take the site down and delete the published files|bc_remove"
+}
+
+# ---------- validation ----------
+bc_user_ok() { [[ $1 =~ ^[A-Za-z][A-Za-z0-9_]{3,31}$ ]]; }
+bc_logo_ok() { [[ $1 =~ ^[A-Za-z0-9]{1,2}$ ]]; }
+bc_name_ok() { local re='^[^[:cntrl:]"'"'"'$`\\]{1,40}$'; [[ $1 =~ $re ]]; }
+bc_web_ok()  { bb_dir_ok "$1" && [[ $1 != /srv && $1 != /opt && $1 != /var && $1 != /home && $1 != /tmp && $1 != "$(bb_dir)" && $1 != "$(bc_dir)" ]]; }
+bc_dom_ok()  { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; }
+bc_ver_lt() {   # a b -> 0 when a < b (versions like v5.3.0-2-gabc)
+  local a=${1#v} b=${2#v}; a=${a%%-*}; b=${b%%-*}
+  [[ $a =~ ^[0-9]+(\.[0-9]+)*$ && $b =~ ^[0-9]+(\.[0-9]+)*$ && $a != "$b" ]] || return 1
+  [[ $(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1) == "$a" ]]
+}
+bc_bot_ver_note() {   # the cabinet needs the deep-link auth endpoints of bot v3.33.0 or newer
+  local v; v=$(git -C "$(bb_dir)" describe --tags --abbrev=0 2>/dev/null) || return 0
+  bc_ver_lt "$v" 3.33.0 && { warn "The bot is at $v; the cabinet needs v3.33.0 or newer (Telegram login would fail). Update the bot first."; return 1; }
+  return 0
+}
+
+# ---------- build (option B) ----------
+bc_prereq() { bb_prereq; }
+bc_clone() {
+  local d r; d=$(bc_dir); r=$(bc_repo)
+  if [[ -d $d/.git ]]; then echo "already cloned: $d"; return 0; fi
+  if [[ -e $d ]] && [[ -n $(ls -A "$d" 2>/dev/null) ]]; then echo "$d exists and is not empty"; return 1; fi
+  mkdir -p "$(dirname "$d")" && git clone "$r" "$d"
+}
+bc_make_env() {
+  local d; d=$(bc_dir); cd "$d" || return 1
+  [[ -f .env.example ]] || { echo ".env.example is missing in $d"; return 1; }
+  [[ -f .env ]] || cp .env.example .env || return 1
+  chmod 600 .env
+  bc_env_set VITE_API_URL /api && bc_env_set VITE_TELEGRAM_BOT_USERNAME "$BC_USER" \
+    && bc_env_set VITE_APP_NAME "$BC_NAME" && bc_env_set VITE_APP_LOGO "$BC_LOGO"
+}
+bc_build() { bc_dcx build cabinet-frontend; }
+bc_extract() {
+  local d rc; d=$(bc_dir); cd "$d" || return 1
+  docker compose rm -sf cabinet-frontend >/dev/null 2>&1
+  docker compose create cabinet-frontend || return 1
+  rm -rf ./cabinet-dist; mkdir -p ./cabinet-dist
+  docker cp "$BC_CONTAINER:/usr/share/nginx/html/." ./cabinet-dist/; rc=$?
+  docker compose rm -sf cabinet-frontend >/dev/null 2>&1
+  (( rc == 0 )) && [[ -s ./cabinet-dist/index.html ]] || { echo "the image did not contain index.html"; return 1; }
+}
+bc_publish() {
+  local d w; d=$(bc_dir); w=$(bc_web)
+  [[ -s $d/cabinet-dist/index.html ]] || { echo "no build output in $d/cabinet-dist"; return 1; }
+  if [[ -d $w && -n $(ls -A "$w" 2>/dev/null) && ! -f $w/.server-setup-cabinet && ! -f $w/index.html ]]; then
+    echo "$w is not empty and does not look like a cabinet folder"; return 1
+  fi
+  mkdir -p "$w" || return 1
+  find "$w" -mindepth 1 -delete || return 1       # the folder itself stays: Nginx has it bind-mounted
+  cp -a "$d/cabinet-dist/." "$w/" || return 1
+  : > "$w/.server-setup-cabinet"; chmod -R a+rX "$w"
+}
+bc_rebuild() {   # build, extract, publish (the Nginx mount sees the new files at once)
+  steps_begin 3
+  run "docker compose build cabinet-frontend (a few minutes)" bc_build   || { finish 1; return 1; }
+  run "Taking the built files out of the image"                bc_extract || { finish 1; return 1; }
+  run "Copying them to $(bc_web)"                              bc_publish || { finish 1; return 1; }
+  finish 0
+}
+
+# ---------- bot side ----------
+bc_origins_merge() {   # current new -> list containing new once
+  local cur=$1 new=$2 o out=""
+  for o in ${cur//,/ }; do [[ $o == "$new" ]] && continue; out+="${out:+,}$o"; done
+  printf '%s' "${out:+$out,}$new"
+}
+bc_bot_apply() {   # domain miniapp(0|1)
+  local dom=$1 o; bb_env_backup >/dev/null
+  bb_env_set CABINET_ENABLED true || return 1
+  bb_env_set CABINET_URL "https://$dom" || return 1
+  o=$(bc_origins_merge "$(bb_env_get CABINET_ALLOWED_ORIGINS)" "https://$dom")
+  bb_env_set CABINET_ALLOWED_ORIGINS "$o" || return 1
+  [[ -n $(bb_env_get CABINET_JWT_SECRET) ]] || bb_env_set CABINET_JWT_SECRET "$(rand_hex 32)" || return 1
+  if [[ ${2:-0} == 1 ]]; then bb_env_set MINIAPP_CUSTOM_URL "https://$dom" || return 1; fi
+  return 0
+}
+bc_bot_recreate() {
+  bb_ready_to_start || { warn "The bot's .env still has missing settings (see Status); not recreating it."; return 1; }
+  bb_dc up -d --force-recreate bot
+}
+bc_bot_menu() {
+  section "Cabinet settings in the bot's .env"
+  bb_need || return 1
+  local -a items=("Show values" "Apply the cabinet settings" "New JWT secret" "Back")
+  local -a descs=("CABINET_* as they are now" "Enable, URL, allowed origins, JWT secret, mini app link, then recreate the bot" "Everybody is logged out of the cabinet" "Return")
+  choose "What do you want to do?" items descs 0
+  local k dom mini=0
+  case $MENU_SEL in
+    0) for k in CABINET_ENABLED CABINET_URL CABINET_JWT_SECRET CABINET_ALLOWED_ORIGINS MINIAPP_CUSTOM_URL MAIN_MENU_MODE; do printf '    %-26s %s\n' "$k" "$(bb_mask "$k" "$(bb_env_get "$k")")"; done ;;
+    1) dom=$(bc_domain)
+       if [[ -z $dom ]]; then ask_line "Cabinet domain (e.g. cabinet.example.com)"; dom=${REPLY_LINE// /}; bc_dom_ok "$dom" || { err "Not a valid domain."; return 1; }; fi
+       confirm "Also point the bot's mini app button at the cabinet (MINIAPP_CUSTOM_URL)?" 1 && mini=1
+       bc_bot_apply "$dom" "$mini" || { err "Could not write .env."; return 1; }
+       ok "Saved. Recreating the bot so it reads .env."; steps_begin 1; run "docker compose up -d --force-recreate bot" bc_bot_recreate; finish $? ;;
+    2) warn "A new secret logs every cabinet user out."
+       confirm "Create a new CABINET_JWT_SECRET?" 0 || return 0
+       bb_env_backup >/dev/null; bb_env_set CABINET_JWT_SECRET "$(rand_hex 32)" || { err "Could not write .env."; return 1; }
+       ok "Saved. Apply it: Start · stop · restart › Apply .env changes." ;;
+  esac
+}
+
+# ---------- Nginx sites (cabinet, hooks) ----------
+bc_ng_cert() { printf '%s/bb_%s_fullchain.pem' "$NG_DIR" "$1"; }
+bc_ng_key()  { printf '%s/bb_%s_privkey.key' "$NG_DIR" "$1"; }
+bc_ng_certs_ok() { [[ -s $(bc_ng_cert "$1") && -s $(bc_ng_key "$1") ]]; }
+bc_ng_mark_b() { printf '# >>> server-setup bedolaga %s >>>' "$1"; }
+bc_ng_mark_e() { printf '# <<< server-setup bedolaga %s <<<' "$1"; }
+bc_ng_strip() { awk -v b="$(bc_ng_mark_b "$1")" -v e="$(bc_ng_mark_e "$1")" '$0==b {skip=1} !skip {print} $0==e {skip=0}' "$2"; }
+bc_ng_ssl() {   # name
+  sed "s/@@NAME@@/$1/g" <<'EOF'
+
+    # SSL (Mozilla Intermediate profile)
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:DHE-RSA-CHACHA20-POLY1305;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:MozSSL:10m;
+    ssl_session_tickets off;
+
+    ssl_certificate "/etc/nginx/ssl/bb_@@NAME@@_fullchain.pem";
+    ssl_certificate_key "/etc/nginx/ssl/bb_@@NAME@@_privkey.key";
+    ssl_trusted_certificate "/etc/nginx/ssl/bb_@@NAME@@_fullchain.pem";
+
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 valid=60s;
+    resolver_timeout 2s;
+
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 256;
+    gzip_types text/plain text/css text/xml text/javascript application/javascript application/x-javascript application/json application/xml application/manifest+json application/wasm image/svg+xml font/ttf font/otf;
+EOF
+}
+bc_ng_block() {   # name domain
+  local name=$1 dom=$2 port ws="" up
+  port=$(bb_env_get WEB_API_PORT); port=${port:-8080}; up="${BB_CONTAINER}:${port}"
+  grep -q 'connection_upgrade' "$NG_DIR/nginx.conf" 2>/dev/null && ws='        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;'
+  bc_ng_mark_b "$name"; echo
+  if [[ $name == cabinet ]]; then
+    sed -e "s|@@DOMAIN@@|$dom|g" -e "s|@@UPSTREAM@@|$up|g" -e "s|@@WEB@@|$(bc_web)|g" <<'EOF' | bc_ng_ws "$ws"
+server {
+    server_name @@DOMAIN@@;
+
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+
+    root @@WEB@@;
+    index index.html;
+
+    # API: /api/x -> bot /x. The bot's address is resolved when a request arrives, so Nginx still starts
+    # when the bot container is stopped (the panel's Nginx must never fail because of this site).
+    # ^~ so that /api/.../file.png (uploads) is not caught by the static-file rule below
+    location ^~ /api/ {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $bb_up @@UPSTREAM@@;
+        rewrite ^/api/(.*)$ /$1 break;
+        proxy_pass http://$bb_up;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+@@WS@@
+        client_max_body_size 50m;
+        proxy_read_timeout 3600s;
+    }
+
+    location ~* \.(?:js|css|woff2?|ttf|ico|png|jpe?g|svg|webp|gif)$ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        access_log off;
+    }
+
+    # Single page app: unknown paths fall back to index.html
+    location / {
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache, must-revalidate";
+    }
+EOF
+  else
+    sed -e "s|@@DOMAIN@@|$dom|g" -e "s|@@UPSTREAM@@|$up|g" <<'EOF' | bc_ng_ws "$ws"
+server {
+    server_name @@DOMAIN@@;
+
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+
+    # Telegram's webhook and the payment providers' callbacks go to the bot's web server
+    location / {
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $bb_up @@UPSTREAM@@;
+        proxy_pass http://$bb_up;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+@@WS@@
+        client_max_body_size 10m;
+    }
+EOF
+  fi
+  bc_ng_ssl "$name"
+  echo "}"
+  bc_ng_mark_e "$name"; echo
+}
+bc_ng_ws() {   # $1 = the two websocket lines, or empty -> the line is dropped
+  if [[ -n $1 ]]; then awk -v t="$1" '$0=="@@WS@@" {print t; next} {print}'; else grep -v '^@@WS@@$'; fi
+}
+bc_ng_conf_apply() {   # name domain
+  local f="$NG_DIR/nginx.conf" tmp esc
+  [[ -f $f ]] || return 1
+  esc=${2//./\\.}
+  if bc_ng_strip "$1" "$f" | grep -qE "server_name[[:space:]]+([^;]*[[:space:]])?${esc}([[:space:]][^;]*)?;"; then
+    echo "$2 already has a server block in nginx.conf that this tool did not create"; return 1
+  fi
+  tmp=$(mktemp "$f.XXXXXX") || return 1
+  { bc_ng_strip "$1" "$f"; echo; bc_ng_block "$1" "$2"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod --reference="$f" "$tmp" 2>/dev/null; mv -f "$tmp" "$f"
+  bc_vhost_on "$1"
+}
+bc_ng_mounts() {   # name -> the compose volume lines this site needs
+  printf '%s\n' "./bb_${1}_fullchain.pem:/etc/nginx/ssl/bb_${1}_fullchain.pem:ro" "./bb_${1}_privkey.key:/etc/nginx/ssl/bb_${1}_privkey.key:ro"
+  [[ $1 == cabinet ]] && printf '%s\n' "$(bc_web):$(bc_web):ro"
+  return 0
+}
+bc_ng_compose_apply() {   # name
+  local f="$NG_DIR/docker-compose.yml" m
+  [[ -f $f ]] || return 1
+  while IFS= read -r m; do
+    grep -qF -- "- $m" "$f" && continue
+    sed -i "/\.\/privkey\.key:\/etc\/nginx\/ssl\/privkey\.key:ro/a\\      - $m" "$f" || return 1
+  done < <(bc_ng_mounts "$1")
+  while IFS= read -r m; do grep -qF -- "- $m" "$f" || return 1; done < <(bc_ng_mounts "$1")
+}
+bc_ng_compose_strip() {   # name
+  local f="$NG_DIR/docker-compose.yml" m
+  [[ -f $f ]] || return 0
+  while IFS= read -r m; do grep -vF -- "- $m" "$f" > "$f.tmp" && cat "$f.tmp" > "$f"; rm -f "$f.tmp"; done < <(bc_ng_mounts "$1")
+  return 0
+}
+bc_ng_snapshot() {
+  mkdir -p "$NG_DIR/.bb-backup" || return 1
+  cp -a "$NG_DIR/nginx.conf" "$NG_DIR/docker-compose.yml" "$NG_DIR/.bb-backup/"
+}
+bc_ng_restore() { cp -a "$NG_DIR/.bb-backup/nginx.conf" "$NG_DIR/.bb-backup/docker-compose.yml" "$NG_DIR/" 2>/dev/null; }
+# Re-running the Nginx task rewrites both files; put the bedolaga sites back (called from there).
+bc_ng_reapply_conf() {
+  local n d
+  for n in $BC_NAMES; do
+    d=$(bc_cfg "${n}_domain"); [[ -n $d ]] && bc_ng_certs_ok "$n" && bc_ng_conf_apply "$n" "$d" >/dev/null 2>&1
+  done
+  return 0
+}
+bc_ng_reapply_compose() {
+  local n d
+  for n in $BC_NAMES; do
+    d=$(bc_cfg "${n}_domain"); [[ -n $d ]] && bc_ng_certs_ok "$n" && bc_ng_compose_apply "$n" >/dev/null 2>&1
+  done
+  return 0
+}
+
+bc_vhost_pre() {   # name -> checks that the panel's Nginx is there
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then err "Docker is missing or its daemon is not running."; return 1; fi
+  if [[ ! -f $NG_DIR/nginx.conf || ! -f $NG_DIR/docker-compose.yml ]] || ! docker inspect remnawave-nginx >/dev/null 2>&1; then
+    err "The panel's Nginx was not found in ${NG_DIR}. Run Remnawave › Nginx Proxy + SSL first."; return 1
+  fi
+  docker network inspect remnawave-network >/dev/null 2>&1 || { err "Docker network 'remnawave-network' not found."; return 1; }
+  if ! bc_ng_certs_ok "$1"; then acme_domain_ports_ok || return 1; fi
+  return 0
+}
+bc_vhost_domain() {   # name suggested -> BC_DOM (must be new, valid, and not another site's domain)
+  local name=$1 sug=${2:-} d ok=0 other
+  BC_DOM=""
+  while (( ! ok )); do
+    if [[ -n $sug ]]; then REPLY_DOMAIN=$sug; sug=""; info "Domain: $REPLY_DOMAIN"
+    else ask_domain "Domain for the ${name} site (its DNS A record must point to this server)" || return 1; fi
+    d=$REPLY_DOMAIN; ok=1
+    for other in "$(rw_env_domain)" "$([[ -s $NG_SUB_FILE ]] && cat "$NG_SUB_FILE")" $(for n in $BC_NAMES; do [[ $n == "$name" ]] || bc_cfg "${n}_domain"; done); do
+      [[ -n $other && $other == "$d" ]] && { err "$d is already used by another site on this Nginx."; ok=0; }
+    done
+  done
+  zone_check "$d" || return 1
+  BC_DOM=$d
+}
+bc_vhost_email() {
+  BC_EMAIL=$(acme_account_email)
+  if [[ -z $BC_EMAIL && ! -x $ACME_BIN ]]; then ask_email "Email for the SSL certificate account" || return 1; BC_EMAIL=$REPLY_EMAIL; fi
+  return 0
+}
+bc_vhost_count() { echo 8; }
+bc_vhost_issue()   { acme_issue "$BC_DOM" "$(bc_ng_key "$BC_NAME_V")" "$(bc_ng_cert "$BC_NAME_V")" "$NG_RELOAD_CMD"; }
+bc_vhost_install() { acme_install_cert "$BC_DOM" "$(bc_ng_key "$BC_NAME_V")" "$(bc_ng_cert "$BC_NAME_V")" "$NG_RELOAD_CMD"; }
+bc_vhost_conf()    { bc_ng_snapshot && bc_ng_conf_apply "$BC_NAME_V" "$BC_DOM"; }
+bc_vhost_compose() { bc_ng_compose_apply "$BC_NAME_V"; }
+bc_vhost_test()    {
+  ng_test_conf || { echo "The new Nginx config is invalid; the previous files were restored and the live proxy was not touched."; bc_ng_restore; return 1; }
+}
+bc_vhost_restart() {
+  ng_start && return 0
+  bc_ng_restore; ng_start >/dev/null 2>&1
+  echo "Nginx did not accept the config; the previous files were restored."; return 1
+}
+bc_vhost_save() { cfg_set "$BB_CONF" "${BC_NAME_V}_domain" "$BC_DOM"; }
+bc_vhost_exec() {   # name domain  (BC_EMAIL set) -- only run steps, the caller does steps_begin/finish
+  BC_NAME_V=$1; BC_DOM=$2
+  run "Installing acme.sh"                                   acme_install "$BC_EMAIL"      || return 1
+  run "Issuing the SSL certificate for ${BC_DOM}"            bc_vhost_issue                || return 1
+  run "Installing the certificate files"                     bc_vhost_install              || return 1
+  run "Adding the server block to nginx.conf"                bc_vhost_conf                 || return 1
+  run "Mounting the certificate (and the files) in the Nginx compose" bc_vhost_compose     || { bc_ng_restore; return 1; }
+  run "Testing the new config (live proxy untouched)"        bc_vhost_test                 || return 1
+  run "Restarting Nginx"                                     bc_vhost_restart              || return 1
+  run "Remembering the domain"                               bc_vhost_save                 || return 1
+}
+bc_vhost_remove_exec() {   # name
+  BC_NAME_V=$1
+  bc_ng_snapshot || return 1
+  local f="$NG_DIR/nginx.conf" tmp; tmp=$(mktemp "$f.XXXXXX") || return 1
+  bc_ng_strip "$1" "$f" > "$tmp" && chmod --reference="$f" "$tmp" 2>/dev/null && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  bc_ng_compose_strip "$1"
+  ng_test_conf || { bc_ng_restore; echo "Invalid config after removal; restored."; return 1; }
+  rm -f "$(bc_ng_cert "$1")" "$(bc_ng_key "$1")"
+  ng_start || { bc_ng_restore; return 1; }
+  cfg_del "$BB_CONF" "${1}_domain"
+}
+
+bc_manual_block() {
+  local dom=${1:-cabinet.example.com}
+  printf '    # Cabinet site for the panel Nginx (nginx.conf). Add the certificate files to its compose file as well.\n'
+  bc_ng_block cabinet "$dom" | sed 's/^/    /'
+}
+bc_site() {
+  section "Cabinet Nginx site & SSL"
+  local -a items=("Create or change the site" "Show the server block" "Remove the site" "Back")
+  local -a descs=("Domain, certificate, server block in the panel's Nginx" "To paste into another proxy by hand" "Server block, mounts and certificate files" "Return")
+  choose "What do you want to do?" items descs 0
+  local dom
+  case $MENU_SEL in
+    0) bc_vhost_pre cabinet || return 1
+       bc_vhost_domain cabinet "$(bc_domain)" || { info "Cancelled."; return 0; }; dom=$BC_DOM
+       bc_vhost_email || { info "Cancelled."; return 0; }
+       warn "The panel's Nginx container is recreated (a few seconds without the panel). Its config is tested first."
+       confirm "Create the site for ${dom}?" 1 || { info "Cancelled."; return 0; }
+       steps_begin "$(bc_vhost_count)"; bc_vhost_exec cabinet "$dom"; local rc=$?; finish $rc
+       (( rc == 0 )) && { ok "https://${dom} is set up."; bc_check; } ;;
+    1) bc_manual_block "$(bc_domain)" ;;
+    2) bc_vhost_on cabinet || { info "No cabinet site is configured."; return 0; }
+       confirm "Remove the cabinet site (the published files stay)?" 0 || return 0
+       steps_begin 1; run "Removing the server block, mounts and certificate" bc_vhost_remove_exec cabinet; finish $? ;;
+  esac
+}
+bc_hooks_site() {
+  section "Nginx site for the webhook domain"
+  bb_need || return 1
+  local u host rc; u=$(bb_env_get WEBHOOK_URL)
+  bb_hook_url_ok "$u" || { err "WEBHOOK_URL in .env is not a valid https address. Set it in the Settings wizard first."; return 1; }
+  host=${u#https://}
+  [[ $host != *:* ]] || { err "WEBHOOK_URL has a port. The site listens on 443 only; use https://domain without a port."; return 1; }
+  bc_vhost_pre hooks || return 1
+  if bc_vhost_on hooks && [[ $(bc_cfg hooks_domain) == "$host" ]]; then ok "The site for $host already exists."; return 0; fi
+  bc_vhost_domain hooks "$host" || { info "Cancelled."; return 0; }
+  bc_vhost_email || { info "Cancelled."; return 0; }
+  info "Everything on this domain goes to the bot's web server (Telegram webhook and payment callbacks)."
+  warn "The panel's Nginx container is recreated (a few seconds without the panel). Its config is tested first."
+  confirm "Create the site for ${BC_DOM}?" 1 || { info "Cancelled."; return 0; }
+  steps_begin "$(bc_vhost_count)"; bc_vhost_exec hooks "$BC_DOM"; rc=$?; finish $rc
+  (( rc == 0 )) && ok "https://${BC_DOM} now reaches the bot. Use \"What Telegram sees\" to check the webhook."
+  return $rc
+}
+
+# ---------- live check, status ----------
+bc_check() {
+  local dom code; dom=$(bc_domain)
+  [[ -n $dom ]] || { info "No cabinet domain yet."; return 0; }
+  code=$(curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve "$dom:443:127.0.0.1" "https://$dom/" 2>/dev/null)
+  case $code in 200) ok "Front end answers (https://$dom/ → 200)." ;; 000|"") err "https://$dom/ does not answer on this server (Nginx down or certificate problem)." ;; *) warn "https://$dom/ answered HTTP $code." ;; esac
+  code=$(curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve "$dom:443:127.0.0.1" "https://$dom/api/cabinet/branding" 2>/dev/null)
+  case $code in
+    200) ok "API answers through /api (branding → 200)." ;;
+    502|503|504) err "/api gives HTTP $code: the bot is not running or is not on the remnawave-network. Check the bot's logs and CABINET_ENABLED." ;;
+    404) warn "/api/cabinet/branding → 404: CABINET_ENABLED is not true in the bot (recreate it after changing .env), or the bot is too old." ;;
+    000|"") err "/api does not answer." ;;
+    *) warn "/api/cabinet/branding answered HTTP $code." ;;
+  esac
+}
+bc_status() {
+  section "Cabinet status"
+  bc_installed || { info "The cabinet is not installed. Use \"Install (guided)\"."; return 0; }
+  local d w dom k; d=$(bc_dir); w=$(bc_web); dom=$(bc_domain)
+  printf '  Source    %s\n  Repo      %s\n  Version   %s (%s)\n' "$d" "$(git -C "$d" remote get-url origin 2>/dev/null)" "$(git -C "$d" describe --tags --always 2>/dev/null)" "$(git -C "$d" log -1 --format=%cs 2>/dev/null)"
+  if bc_published; then printf '  Published %s  (%s files, built %s)\n' "$w" "$(find "$w" -type f | wc -l)" "$(date -r "$w/index.html" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  else printf '  Published not yet (%s is empty)\n' "$w"; fi
+  printf '  Build     VITE_TELEGRAM_BOT_USERNAME=%s  VITE_APP_NAME=%s  VITE_APP_LOGO=%s\n' "$(bc_env_get VITE_TELEGRAM_BOT_USERNAME)" "$(bc_env_get VITE_APP_NAME)" "$(bc_env_get VITE_APP_LOGO)"
+  printf '  Domain    %s\n' "${dom:-not set}"
+  if bc_vhost_on cabinet; then
+    printf '  Nginx     site present'
+    bc_ng_certs_ok cabinet && printf ', certificate until %s' "$(openssl x509 -enddate -noout -in "$(bc_ng_cert cabinet)" 2>/dev/null | cut -d= -f2)"
+    echo
+  else printf '  Nginx     no cabinet site\n'; fi
+  echo; printf '  %sBot side%s\n' "$BOLD" "$RST"
+  if bb_installed; then
+    for k in CABINET_ENABLED CABINET_URL CABINET_ALLOWED_ORIGINS CABINET_JWT_SECRET MINIAPP_CUSTOM_URL; do printf '    %-26s %s\n' "$k" "$(bb_mask "$k" "$(bb_env_get "$k")")"; done
+    [[ $(bb_env_get CABINET_ENABLED) == true ]] || warn "CABINET_ENABLED is not true: the API answers 404 (Bot settings › Apply)."
+    bc_bot_ver_note
+  else warn "bedolaga-bot is not installed."; fi
+  echo; bc_check
+}
+bc_cli_status() { bc_status 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+
+# ---------- install / update / branding / remove ----------
+bc_ask_branding() {   # fills BC_USER BC_NAME BC_LOGO (current values are the defaults)
+  local def u j
+  def=$(bc_env_get VITE_TELEGRAM_BOT_USERNAME 2>/dev/null); [[ $def == your_bot_username ]] && def=""
+  if [[ -z $def ]] && j=$(bb_tg_call getMe 2>/dev/null) && grep -q '"ok":true' <<<"$j"; then
+    u=$(sed -n 's/.*"username":"\([^"]*\)".*/\1/p' <<<"$j"); [[ -n $u ]] && { def=$u; info "The bot's username is @$u (from Telegram)."; }
+  fi
+  BC_USER=""
+  while :; do
+    ask_line "Bot username without @${def:+ [$def]}"; u=${REPLY_LINE// /}; u=${u#@}; u=${u:-$def}
+    if bc_user_ok "$u"; then BC_USER=$u; break; fi
+    err "A Telegram username is 4-32 letters, digits or _."; confirm "Try again?" 1 || return 1
+  done
+  [[ ${BC_USER,,} == *bot ]] || warn "Bot usernames normally end in \"bot\"; check it."
+  def=$(bc_env_get VITE_APP_NAME 2>/dev/null); [[ -n $def && $def != "VPN Cabinet" ]] || def="My VPN"
+  BC_NAME=$def; ask_line "Name shown in the header and the browser tab [$def]"
+  if [[ -n $REPLY_LINE ]]; then bc_name_ok "$REPLY_LINE" && BC_NAME=$REPLY_LINE || warn "That name has characters this tool will not write; kept \"$def\"."; fi
+  def=$(bc_env_get VITE_APP_LOGO 2>/dev/null); def=${def:-V}; BC_LOGO=$def; ask_line "Logo text, 1-2 characters [$def]"
+  if [[ -n $REPLY_LINE ]]; then bc_logo_ok "${REPLY_LINE// /}" && BC_LOGO=${REPLY_LINE// /} || warn "Not 1-2 letters/digits; kept \"$def\"."; fi
+  info "The name and logo are also read from the bot's admin panel at run time, so a rebuild is only needed for these first values."
+  return 0
+}
+bc_install() {
+  section "Install the Bedolaga cabinet (build from source, option B)"
+  info "Steps: clone → .env (VITE_*) → docker compose build → take the files out → copy to the web folder → Nginx site → bot .env → recreate the bot."
+  bb_need || return 1
+  [[ -f $(bb_envf) ]] || { err "The bot has no .env yet."; return 1; }
+  bc_bot_ver_note || { confirm "Continue anyway?" 0 || return 1; }
+  bc_prereq || return 1
+  local ram; ram=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+  [[ -n $ram ]] && (( ram < 1500 )) && warn "Only ${ram} MB of RAM: the Node build can run out of memory. Add swap (System tab) before building."
+  local d r w; d=$(bc_dir); r=$(bc_repo); w=$(bc_web)
+  ask_line "Cabinet repository [$r]"; [[ -n $REPLY_LINE ]] && r=${REPLY_LINE// /}
+  bb_repo_ok "$r" || { err "Not a valid https:// repository URL."; return 1; }
+  ask_line "Source folder [$d]"; [[ -n $REPLY_LINE ]] && d=${REPLY_LINE// /}
+  bb_dir_ok "$d" && [[ $d != "$(bb_dir)" ]] || { err "That folder is not allowed."; return 1; }
+  ask_line "Folder that Nginx serves [$w]"; [[ -n $REPLY_LINE ]] && w=${REPLY_LINE// /}
+  cfg_set "$BB_CONF" cab_dir "$d"; cfg_set "$BB_CONF" cab_web "$w"
+  bc_web_ok "$w" || { err "That web folder is not allowed (use something like /srv/cabinet)."; return 1; }
+  echo; bc_ask_branding || { info "Cancelled."; return 0; }
+  local vh=1 dom="" mini=0
+  if bc_vhost_pre cabinet; then
+    bc_vhost_domain cabinet "$(bc_domain)" || { info "Cancelled."; return 0; }; dom=$BC_DOM
+    bc_vhost_email || { info "Cancelled."; return 0; }
+  else
+    vh=0; warn "Without the panel's Nginx the site cannot be created here. The cabinet is built and a server block is shown for your own proxy."
+    ask_line "Cabinet domain for the bot settings (e.g. cabinet.example.com)"; dom=${REPLY_LINE// /}
+    bc_dom_ok "$dom" || { err "Not a valid domain."; return 1; }
+  fi
+  confirm "Also point the bot's mini app button at the cabinet (MINIAPP_CUSTOM_URL)?" 1 && mini=1
+  echo
+  info "Repository  : $r"; info "Source      : $d"; info "Web folder  : $w"; info "Domain      : https://$dom"
+  info "Branding    : @$BC_USER · $BC_NAME · $BC_LOGO"
+  (( vh )) && warn "The panel's Nginx is recreated at the end (a few seconds), after its config passed a test."
+  warn "The bot container is recreated to read the new CABINET_* settings."
+  confirm "Start the installation?" 1 || { info "Cancelled."; return 0; }
+  cfg_set "$BB_CONF" cab_repo "$r"
+  local n=6; (( vh )) && n=$(( n + $(bc_vhost_count) ))
+  steps_begin "$n"
+  run "Cloning the cabinet repository"                      bc_clone      || { finish 1; return 1; }
+  run "Writing .env (VITE_API_URL, username, name, logo)"   bc_make_env   || { finish 1; return 1; }
+  run "docker compose build cabinet-frontend (a few minutes)" bc_build    || { finish 1; return 1; }
+  run "Taking the built files out of the image"             bc_extract    || { finish 1; return 1; }
+  run "Copying them to ${w}"                                bc_publish    || { finish 1; return 1; }
+  if (( vh )); then bc_vhost_exec cabinet "$dom" || { finish 1; return 1; }; else cfg_set "$BB_CONF" cabinet_domain "$dom"; fi
+  run "Enabling the cabinet in the bot's .env"              bc_bot_apply "$dom" "$mini" || { finish 1; return 1; }
+  finish 0
+  steps_begin 1; run "Recreating the bot (docker compose up -d --force-recreate bot)" bc_bot_recreate; finish $?
+  sleep "${BB_WAIT:-3}"
+  echo; (( vh )) && bc_check || bc_manual_block "$dom"
+  echo
+  info "Telegram login: in @BotFather open Bot Settings › Domain and set ${BOLD}${dom}${RST} for @${BC_USER}."
+  info "Open https://${dom} in a browser. Logs of the bot: Manage › bedolaga-bot › Logs."
+  return 0
+}
+bc_update() {
+  section "Update the cabinet"
+  bc_installed || { warn "The cabinet is not installed."; return 1; }
+  bc_prereq || return 1
+  local d n; d=$(bc_dir)
+  local -a items=("Pull the new version and rebuild" "Rebuild only" "Back") descs=("git pull --ff-only, then build and publish" "Same sources (after changing the branding, say)" "Return")
+  choose "What do you want to do?" items descs 0
+  case $MENU_SEL in
+    0) git -C "$d" fetch --quiet origin >>"$LOG" 2>&1 || { err "git fetch failed (see $LOG)."; return 1; }
+       n=$(git -C "$d" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
+       if [[ ${n:-0} == 0 ]]; then ok "Already up to date ($(git -C "$d" describe --tags --always))."; confirm "Rebuild anyway?" 0 || return 0
+       else
+         info "$n new commit(s):"; git -C "$d" log --oneline 'HEAD..@{u}' | head -n 15 | sed 's/^/    /'
+         confirm "Pull and rebuild now?" 1 || { info "Cancelled."; return 0; }
+         steps_begin 1; run "git pull --ff-only" git -C "$d" pull --ff-only || { finish 1; err "The pull failed; nothing was rebuilt."; return 1; }; finish 0
+       fi
+       bc_rebuild ;;
+    1) bc_rebuild ;;
+    *) return 0 ;;
+  esac
+  local rc=$?; (( rc == 0 )) && ok "Published. Reload the page in the browser (Ctrl+F5)."; return $rc
+}
+bc_brand() {
+  section "Cabinet branding & bot username"
+  bc_installed || { warn "The cabinet is not installed."; return 1; }
+  bc_ask_branding || { info "Cancelled."; return 0; }
+  bc_make_env >/dev/null 2>&1 || { err "Could not write the cabinet's .env."; return 1; }
+  ok "Saved in $(bc_envf)."
+  confirm "Rebuild now so the new values go into the front end?" 1 && bc_rebuild
+}
+bc_remove() {
+  section "Remove the cabinet"
+  bc_installed || bc_published || { info "Nothing to remove."; return 0; }
+  warn "The site is taken down and the published files are deleted. The source folder and the bot's CABINET_* settings are kept."
+  confirm "Continue?" 0 || { info "Cancelled."; return 0; }
+  if bc_vhost_on cabinet; then steps_begin 1; run "Removing the Nginx site" bc_vhost_remove_exec cabinet || { finish 1; return 1; }; finish 0; fi
+  local w; w=$(bc_web)
+  if [[ -f $w/.server-setup-cabinet ]]; then find "$w" -mindepth 1 -delete && ok "Deleted the files in $w."
+  elif [[ -d $w ]]; then warn "$w was not created by this tool; its files were left alone."; fi
+  cfg_del "$BB_CONF" cabinet_domain
+  if confirm "Also delete the source folder $(bc_dir)?" 0; then rm -rf -- "$(bc_dir)" && cfg_del "$BB_CONF" cab_dir && ok "Source folder deleted."; fi
+  info "In the bot's .env, CABINET_ENABLED stays true; turn it off with Edit .env by hand if you no longer want the API."
+}
+#<<END:bbcab>>
+
+#<<MODULE:doctor>>
+# ============================================================
+#  DOCTOR · read-only diagnosis of the whole server
+#    system, network, Docker, containers, Nginx, certificates, DNS, firewall, services, logs, backups
+#    Changes nothing. Prints no secrets. Exit code: 0 = all good, 1 = warnings, 2 = problems.
+#    server-setup --doctor [--save] [--offline]
+# ============================================================
+DR_N=(0 0 0)
+DR_OFFLINE="${DR_OFFLINE:-0}"
+DR_IP=""
+
+register_module_doctor() {
+  register_task "More" dr_doctor "Doctor (full diagnosis)" "Reads everything and changes nothing;System, Docker, containers, certificates, DNS, firewall, backups;Every problem comes with the way to fix it" dr_task "" 1
+  register_cli --doctor dr_cli "read-only diagnosis of this server: [--save] [--offline]"
+}
+
+dr_row() {   # level(0 ok,1 warn,2 bad) label detail
+  local tag
+  case $1 in 0) tag="${GRN}[ OK ]${RST}" ;; 1) tag="${YEL}[WARN]${RST}" ;; *) tag="${RED}[FAIL]${RST}" ;; esac
+  printf '  %s %-26s %s\n' "$tag" "$2" "${3:-}"
+  DR_N[$1]=$(( DR_N[$1] + 1 ))
+}
+dr_hint() { printf '           %s→ %s%s\n' "$GRY" "$*" "$RST"; }
+dr_head() { printf '\n  %s%s%s\n' "$BOLD" "$1" "$RST"; }
+dr_unit_exists() { systemctl list-unit-files --no-legend "$1.service" 2>/dev/null | grep -q "^$1\.service"; }
+
+# ---------- 1. system ----------
+dr_sys() {
+  dr_head "System"
+  local os cores load1 memt mema swp free_mb pct ino v oom
+  os=$( . "${SS_ROOT:-}/etc/os-release" 2>/dev/null && echo "${PRETTY_NAME:-unknown}" )
+  dr_row 0 "OS / kernel" "${os:-unknown}, $(uname -r 2>/dev/null)"
+  cores=$(nproc 2>/dev/null || echo 1)
+  load1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)
+  if [[ -n $load1 ]]; then
+    if awk -v l="$load1" -v c="$cores" 'BEGIN { exit !(l > c * 2) }'; then dr_row 1 "Load" "$load1 on $cores core(s): the server is overloaded"; dr_hint "server-setup --stats, then look at the busiest container: docker stats --no-stream"
+    else dr_row 0 "Load" "$load1 on $cores core(s)"; fi
+  fi
+  memt=$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  mema=$(awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  swp=$(awk '/^SwapTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  if [[ -n $memt && -n $mema ]] && (( memt > 0 )); then
+    pct=$(( mema * 100 / memt ))
+    if   (( pct < 8 ));  then dr_row 2 "Memory" "${mema} of ${memt} MB free (${pct}%), swap ${swp:-0} MB"; dr_hint "Tune › Swap/zram, or a bigger plan: the kernel will start killing processes"
+    elif (( pct < 15 )); then dr_row 1 "Memory" "${mema} of ${memt} MB free (${pct}%), swap ${swp:-0} MB"
+    else dr_row 0 "Memory" "${mema} of ${memt} MB free (${pct}%), swap ${swp:-0} MB"; fi
+    if (( ${swp:-0} == 0 && memt < 2500 )); then dr_row 1 "Swap" "none on a ${memt} MB server"; dr_hint "Tune › Swap / zram"; fi
+  fi
+  free_mb=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}'); pct=$(df -P / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}')
+  if [[ -n $pct ]]; then
+    if   (( pct >= 95 )); then dr_row 2 "Disk /" "${pct}% used, ${free_mb} MB free"; dr_hint "server-setup --docker-prune ; journalctl --vacuum-size=200M ; apt clean"
+    elif (( pct >= 88 )); then dr_row 1 "Disk /" "${pct}% used, ${free_mb} MB free"; dr_hint "server-setup --docker-prune ; journalctl --vacuum-size=200M"
+    else dr_row 0 "Disk /" "${pct}% used, ${free_mb} MB free"; fi
+  fi
+  ino=$(df -Pi / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}')
+  if [[ $ino =~ ^[0-9]+$ ]]; then
+    if (( ino >= 90 )); then dr_row 1 "Inodes /" "${ino}% used"; else dr_row 0 "Inodes /" "${ino}% used"; fi
+  fi
+  if [[ -f /var/run/reboot-required ]]; then dr_row 1 "Reboot" "a reboot is pending (kernel or libc update)"; dr_hint "reboot when the VPN may be down for a minute; Extras › Scheduled reboot can do it at night"; else dr_row 0 "Reboot" "none pending"; fi
+  v=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+  case $v in yes) dr_row 0 "Clock" "synchronised" ;; no) dr_row 1 "Clock" "not synchronised: certificates and TOTP break"; dr_hint "Tune › Time sync (chrony)" ;; *) dr_row 1 "Clock" "state unknown" ;; esac
+  if command -v systemctl >/dev/null 2>&1; then
+    v=$(systemctl --failed --no-legend --plain 2>/dev/null | grep -c '\.service')
+    if (( v > 0 )); then dr_row 1 "Failed units" "$v failed: $(systemctl --failed --no-legend --plain 2>/dev/null | awk '/\.service/ {print $1}' | head -4 | tr '\n' ' ')"; dr_hint "systemctl --failed ; journalctl -u <unit> -n 50"
+    else dr_row 0 "Failed units" "none"; fi
+  fi
+  if command -v journalctl >/dev/null 2>&1; then
+    oom=$(journalctl -k --since "7 days ago" --no-pager -q 2>/dev/null | grep -ciE 'out of memory|oom-kill|oom_reaper')
+    if (( ${oom:-0} > 0 )); then dr_row 1 "Out-of-memory kills" "${oom} line(s) in the last 7 days"; dr_hint "a container or service is being killed: add swap/RAM or set memory limits"; else dr_row 0 "Out-of-memory kills" "none in 7 days"; fi
+  fi
+}
+
+# ---------- 2. network ----------
+dr_net() {
+  dr_head "Network"
+  if [[ $DR_OFFLINE == 1 ]]; then dr_row 0 "Internet" "skipped (--offline)"; return 0; fi
+  if getent hosts github.com >/dev/null 2>&1; then dr_row 0 "DNS (resolver)" "github.com resolves"; else dr_row 2 "DNS (resolver)" "cannot resolve github.com"; dr_hint "check /etc/resolv.conf ; resolvectl status"; fi
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS -m 6 -o /dev/null https://github.com 2>/dev/null; then dr_row 0 "Internet (HTTPS)" "github.com reachable"; else dr_row 1 "Internet (HTTPS)" "cannot reach github.com over HTTPS"; fi
+    DR_IP=$(ssl_public_ip 2>/dev/null)
+    if [[ -n $DR_IP ]]; then dr_row 0 "Public IPv4" "detected"; else dr_row 1 "Public IPv4" "could not detect (needed to compare DNS records)"; fi
+  fi
+  if ip -6 addr show scope global 2>/dev/null | grep -q 'inet6'; then dr_row 0 "IPv6" "a global address is present"; else dr_row 0 "IPv6" "no global address (IPv4 only)"; fi
+}
+
+# ---------- 3. docker ----------
+dr_docker_repo_stale() {   # read-only twin of docker_stale_repo_fix
+  local f mine="download.docker.com/linux/${OS_ID:-}" bad=""
+  [[ -n ${OS_ID:-} ]] || return 1
+  for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list; do
+    [[ -f $f ]] || continue
+    grep -v '^[[:space:]]*#' "$f" 2>/dev/null | grep -q 'download\.docker\.com' || continue
+    grep -v '^[[:space:]]*#' "$f" | grep 'download\.docker\.com' | grep -qvF "$mine" && bad+="$f "
+  done
+  [[ -n $bad ]] && { printf '%s' "${bad% }"; return 0; }
+  return 1
+}
+dr_docker() {
+  dr_head "Docker"
+  local v n dj="${SS_ROOT:-}/etc/docker/daemon.json" bad
+  if ! command -v docker >/dev/null 2>&1; then
+    if [[ -f $RW_DIR/docker-compose.yml || -f $RN_DIR/docker-compose.yml ]]; then dr_row 2 "Docker" "not installed, but a panel/node folder exists"; else dr_row 1 "Docker" "not installed"; fi
+    dr_hint "Setup › Install Docker"
+    return 0
+  fi
+  if ! docker info >/dev/null 2>&1; then dr_row 2 "Docker daemon" "installed but not answering"; dr_hint "systemctl status docker ; journalctl -u docker -n 50"; return 0; fi
+  v=$(docker version -f '{{.Server.Version}}' 2>/dev/null); dr_row 0 "Docker daemon" "running${v:+, version $v}"
+  v=$(docker compose version --short 2>/dev/null)
+  if [[ -n $v ]]; then dr_row 0 "Compose plugin" "$v"; else dr_row 2 "Compose plugin" "'docker compose' is missing"; dr_hint "apt install docker-compose-plugin (Install Docker does it)"; fi
+  if bad=$(dr_docker_repo_stale); then dr_row 1 "Docker apt source" "points to another distro: $bad"; dr_hint "Install Docker moves it aside; until then 'apt update' fails with 404"; else dr_row 0 "Docker apt source" "fine"; fi
+  if [[ -f $dj ]]; then
+    if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$dj" 2>/dev/null; then dr_row 2 "daemon.json" "is not valid JSON: Docker will not start after a restart"; dr_hint "fix or remove $dj"
+    elif grep -q 'max-size' "$dj" 2>/dev/null; then dr_row 0 "Container logs" "size-limited in daemon.json"
+    else dr_row 1 "Container logs" "unlimited: a chatty container can fill the disk"; dr_hint "Docker › Log limits (log-opts max-size/max-file) in daemon.json"; fi
+  else dr_row 1 "Container logs" "no daemon.json: logs are unlimited"; dr_hint "add log-opts max-size=10m max-file=3 to /etc/docker/daemon.json and restart Docker"; fi
+  n=$(docker images -f dangling=true -q 2>/dev/null | wc -l)
+  if (( n > 20 )); then dr_row 1 "Dangling images" "$n unused layers"; dr_hint "server-setup --docker-prune"; else dr_row 0 "Dangling images" "$n"; fi
+}
+
+# ---------- 4. containers ----------
+dr_container_row() {   # name expected(0|1) status-text
+  local name=$1 exp=$2 st=$3 rc=""
+  rc=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null)
+  case $st in
+    *"(unhealthy)"*)  dr_row 2 "$name" "$st"; dr_hint "docker logs --tail 50 $name" ;;
+    Restarting*)      dr_row 2 "$name" "$st"; dr_hint "crash loop: docker logs --tail 50 $name" ;;
+    Up*)
+      if [[ $rc =~ ^[0-9]+$ ]] && (( rc >= 5 )); then dr_row 1 "$name" "$st, restarted ${rc} times"; dr_hint "docker logs --tail 50 $name"
+      else dr_row 0 "$name" "$st"; fi ;;
+    Exited*|Created*|Dead*) if (( exp )); then dr_row 2 "$name" "$st"; dr_hint "docker logs --tail 50 $name ; then --start"; else dr_row 1 "$name" "$st"; fi ;;
+    *) dr_row 1 "$name" "$st" ;;
+  esac
+}
+dr_containers() {
+  dr_head "Containers"
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || { dr_row 0 "Containers" "skipped (Docker not running)"; return 0; }
+  local line name st exp list; list=$(docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null)
+  local -a want=()
+  [[ -f $RW_DIR/docker-compose.yml ]]    && want+=(remnawave)
+  [[ -f $NG_DIR/docker-compose.yml ]]    && want+=(remnawave-nginx)
+  [[ -f $SP_DIR/docker-compose.yml ]]    && want+=(remnawave-subscription-page)
+  [[ -f $RN_DIR/docker-compose.yml ]]    && want+=(remnanode)
+  [[ -f "$(bb_dir)/docker-compose.local.yml" || -f "$(bb_dir)/docker-compose.yml" ]] && want+=("$BB_CONTAINER")
+  for name in "${want[@]}"; do
+    grep -q "^${name}|" <<<"$list" || { dr_row 2 "$name" "container does not exist"; dr_hint "its folder exists; run the task again or: docker compose up -d in that folder"; }
+  done
+  if [[ -z $list ]]; then (( ${#want[@]} )) || dr_row 0 "Containers" "none (nothing installed yet)"; return 0; fi
+  while IFS='|' read -r name st; do
+    [[ -n $name ]] || continue
+    exp=0; in_list "$name" "${want[@]:-}" && exp=1
+    dr_container_row "$name" "$exp" "$st"
+  done <<<"$list"
+  return 0
+}
+
+# ---------- 5. nginx ----------
+dr_nginx() {
+  dr_head "Nginx"
+  if ! command -v docker >/dev/null 2>&1 || ! docker inspect remnawave-nginx >/dev/null 2>&1; then dr_row 0 "Nginx" "not installed here (nothing to check)"; return 0; fi
+  if docker exec remnawave-nginx nginx -t >/dev/null 2>&1; then dr_row 0 "nginx -t" "configuration is valid"
+  else dr_row 2 "nginx -t" "configuration test FAILS (a reload would break the sites)"; dr_hint "docker exec remnawave-nginx nginx -t   (shows the line); backups: $NG_DIR/nginx.conf.bak-*"; fi
+  if [[ -f $NG_DIR/nginx.conf ]]; then
+    if grep -q 'default_server' "$NG_DIR/nginx.conf"; then dr_row 0 "Site mode" "IP address site (default_server)"; elif grep -q 'ssl_reject_handshake on' "$NG_DIR/nginx.conf"; then dr_row 0 "Site mode" "protected: unknown host names are rejected"; fi
+  fi
+}
+
+# ---------- 6. certificates ----------
+dr_cert_row() {   # file
+  local f=$1 end ep days san name
+  [[ -s $f ]] || return 0
+  end=$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2) || return 0
+  [[ -n $end ]] || return 0
+  ep=$(date -d "$end" +%s 2>/dev/null) || return 0
+  days=$(( ( ep - $(date +%s) ) / 86400 ))
+  san=$(openssl x509 -in "$f" -noout -ext subjectAltName 2>/dev/null | grep -oE '(DNS:|IP Address:)[^, ]*' | head -1 | cut -d: -f2)
+  name=${san:-$(basename "$f")}
+  if is_ip_ident "$name"; then
+    if   (( days < 0 )); then dr_row 2 "Cert $name" "IP certificate EXPIRED"; dr_hint "port 80 must be free and open; server-setup › Domains & SSL, then re-issue"
+    elif (( days < 1 )); then dr_row 1 "Cert $name" "IP certificate expires within a day (renewal not running?)"; dr_hint "check cron and port 80: ~/.acme.sh/acme.sh --cron --home ~/.acme.sh"
+    else dr_row 0 "Cert $name" "IP certificate, ${days} day(s) left (short-lived, renewed every 3-4 days)"; fi
+  else
+    if   (( days < 0 ));  then dr_row 2 "Cert $name" "EXPIRED ${days#-} day(s) ago"; dr_hint "re-issue: Domains & SSL; check that cron and port $(acme_domain_ports_text) work"
+    elif (( days < 10 )); then dr_row 2 "Cert $name" "expires in ${days} day(s): automatic renewal is not working"; dr_hint "~/.acme.sh/acme.sh --cron --home ~/.acme.sh --force -d $name   (read its error)"
+    elif (( days < 21 )); then dr_row 1 "Cert $name" "expires in ${days} day(s)"
+    else dr_row 0 "Cert $name" "valid, ${days} day(s) left"; fi
+  fi
+}
+dr_certs() {
+  dr_head "Certificates"
+  local f n=0 seen=""
+  for f in "$NG_DIR"/*fullchain*.pem "$RN_DIR"/tls/fullchain.pem; do
+    [[ -s $f ]] || continue
+    [[ $seen == *"|$f|"* ]] && continue; seen+="|$f|"
+    dr_cert_row "$f"; n=$((n+1))
+  done
+  (( n )) || dr_row 0 "Certificates" "none installed yet"
+  if (( n )) || [[ -x $ACME_BIN ]]; then
+    if [[ -x $ACME_BIN ]]; then
+      if crontab -l 2>/dev/null | grep -q 'acme\.sh'; then dr_row 0 "Renewal cron" "acme.sh is scheduled ($(acme_mode) validation for domains)"
+      else dr_row 2 "Renewal cron" "no acme.sh line in root's crontab: certificates will expire"; dr_hint "~/.acme.sh/acme.sh --install-cronjob"; fi
+      if dr_unit_exists cron || dr_unit_exists crond; then
+        if systemctl is-active --quiet cron 2>/dev/null || systemctl is-active --quiet crond 2>/dev/null; then dr_row 0 "cron service" "running"; else dr_row 2 "cron service" "not running: no renewals"; dr_hint "systemctl enable --now cron"; fi
+      fi
+    elif (( n )); then dr_row 1 "acme.sh" "certificates exist but acme.sh is not installed (no automatic renewal)"; fi
+  fi
+}
+
+# ---------- 7. DNS of our domains ----------
+dr_dns_row() {   # label domain
+  local label=$1 d=$2 got
+  [[ -n $d ]] || return 0
+  is_ip_ident "$d" && { dr_row 0 "$label" "uses the IP address itself"; return 0; }
+  got=$(getent ahostsv4 "$d" 2>/dev/null | awk 'NR==1 {print $1}')
+  if [[ -z $got ]]; then dr_row 2 "$label $d" "does not resolve"; dr_hint "add an A record to this server at your DNS provider"
+  elif [[ -z $DR_IP ]]; then dr_row 0 "$label $d" "resolves to $got"
+  elif [[ $got == "$DR_IP" ]]; then dr_row 0 "$label $d" "points to this server"
+  else dr_row 1 "$label $d" "points to $got, not to this server (fine behind a CDN/proxy, otherwise fix the A record)"; fi
+}
+dr_dns() {
+  dr_head "Domain names"
+  if [[ $DR_OFFLINE == 1 ]]; then dr_row 0 "Domains" "skipped (--offline)"; return 0; fi
+  local pd sd cdom hd nd
+  pd=$(rw_env_domain 2>/dev/null)
+  [[ -f $NG_SUB_FILE ]] && sd=$(tr -d ' \r\n' < "$NG_SUB_FILE")
+  cdom=$(cfg_get "$BB_CONF" cabinet_domain); hd=$(cfg_get "$BB_CONF" hooks_domain)
+  if [[ -s $RN_DIR/tls/fullchain.pem ]]; then nd=$(openssl x509 -in "$RN_DIR/tls/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE '(DNS:|IP Address:)[^, ]*' | head -1 | cut -d: -f2); fi
+  if [[ -z ${pd:-}${sd:-}${cdom:-}${hd:-}${nd:-} ]]; then dr_row 0 "Domains" "none configured"; return 0; fi
+  dr_dns_row "Panel" "${pd:-}"; dr_dns_row "Subscription" "${sd:-}"; dr_dns_row "Cabinet" "${cdom:-}"; dr_dns_row "Bot webhook" "${hd:-}"; dr_dns_row "Node" "${nd:-}"
+}
+
+# ---------- 8. firewall and open ports ----------
+dr_ports() {
+  dr_head "Firewall and ports"
+  local p sp pub addr port risky="" listed=""
+  if command -v ufw >/dev/null 2>&1; then
+    if ufw_is_active; then
+      dr_row 0 "UFW" "active"
+      ufw status verbose 2>/dev/null | grep -q '^Default: *\(deny\|reject\) (incoming)' || { dr_row 1 "UFW default" "incoming is not 'deny'"; dr_hint "Firewall › Secure setup"; }
+      for sp in $(detect_ssh_ports 2>/dev/null); do
+        if ufw status 2>/dev/null | grep -qE "^${sp}(/tcp)?[[:space:]]+(ALLOW|LIMIT)"; then dr_row 0 "SSH port $sp" "allowed in UFW"
+        else dr_row 2 "SSH port $sp" "no ALLOW/LIMIT rule: you can lock yourself out"; dr_hint "ufw limit $sp/tcp   (before the next reboot or ufw reload)"; fi
+      done
+    else dr_row 1 "UFW" "installed but not active"; dr_hint "Firewall › Secure setup"; fi
+  else dr_row 1 "UFW" "not installed: every listening port is reachable"; dr_hint "Firewall › Secure setup"; fi
+  pub=$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -vE '^(127\.|\[::1\]|::1)' | sed -E 's/.*[:.]([0-9]+)$/\1/' | sort -un | tr '\n' ' ')
+  if [[ -z $pub ]]; then dr_row 0 "Listening on all interfaces" "nothing"
+  else
+    for port in $pub; do
+      case $port in 3306|5432|6379|27017|9200|2375|2376|11211) risky+="$port " ;; esac
+    done
+    dr_row 0 "Listening publicly" "${pub% }"
+    if [[ -n $risky ]]; then dr_row 2 "Exposed service" "port(s) ${risky% }: a database/cache/Docker API is reachable from outside"; dr_hint "bind it to 127.0.0.1 in its compose file; server-setup --exposure shows what Docker publishes"; fi
+  fi
+}
+
+# ---------- 9. services ----------
+dr_services() {
+  dr_head "Services"
+  command -v systemctl >/dev/null 2>&1 || { dr_row 0 "Services" "skipped (no systemd)"; return 0; }
+  local s lvl seen=0
+  for s in ssh sshd fail2ban crowdsec cron crond chrony chronyd systemd-timesyncd docker unattended-upgrades; do
+    dr_unit_exists "$s" || continue
+    seen=$((seen+1)); lvl=1; case $s in ssh|sshd|docker) lvl=2 ;; esac
+    if systemctl is-active --quiet "$s" 2>/dev/null; then dr_row 0 "$s" "active"; else dr_row "$lvl" "$s" "installed but not active"; dr_hint "systemctl status $s ; systemctl restart $s"; fi
+  done
+  (( seen )) || dr_row 0 "Services" "no known service installed"
+}
+
+# ---------- 10. logs ----------
+dr_logs() {
+  dr_head "Logs (last 24 hours)"
+  command -v journalctl >/dev/null 2>&1 || { dr_row 0 "Journal" "skipped (no journalctl)"; return 0; }
+  local n; n=$(journalctl -p err --since "24 hours ago" --no-pager -q 2>/dev/null | wc -l)
+  if   (( n > 300 )); then dr_row 1 "Errors in journal" "$n line(s): something is failing repeatedly"; dr_hint "journalctl -p err --since '24 hours ago' | cut -c1-160 | sort | uniq -c | sort -rn | head"
+  else dr_row 0 "Errors in journal" "$n line(s)"; fi
+  n=$(journalctl -u ssh -u sshd --since "24 hours ago" --no-pager -q 2>/dev/null | grep -c 'Failed password')
+  if   (( n > 500 )); then dr_row 1 "SSH failed logins" "$n failed password attempts in 24 hours"; dr_hint "Security › SSH hardening (keys only) and Fail2ban"
+  else dr_row 0 "SSH failed logins" "$n"; fi
+}
+
+# ---------- 11. backups, monitoring, secrets ----------
+dr_backup() {
+  dr_head "Backups, alerts, secrets"
+  local d newest age f mode have=0
+  [[ -f $RW_DIR/.env || -f $RN_DIR/docker-compose.yml || -f "$(bb_dir)/.env" ]] && have=1
+  d=$(bk_dir 2>/dev/null)
+  newest=$(bk_list_dir "$d" 2>/dev/null | head -n 1)
+  if [[ -n $newest && -f $d/$newest ]]; then
+    age=$(( ( $(date +%s) - $(stat -c %Y "$d/$newest") ) / 86400 ))
+    if   (( age > 8 )); then dr_row 2 "Newest backup" "${age} day(s) old"; dr_hint "Backup › Create now, and check the schedule"
+    elif (( age > 2 )); then dr_row 1 "Newest backup" "${age} day(s) old"
+    else dr_row 0 "Newest backup" "${age} day(s) old"; fi
+  elif (( have )); then dr_row 1 "Backups" "none yet"; dr_hint "server-setup --backup"
+  else dr_row 0 "Backups" "nothing to back up yet"; fi
+  if (( have )); then
+    if chk_backup; then dr_row 0 "Backup schedule" "timer enabled"; else dr_row 1 "Backup schedule" "no timer: backups happen only when you run them"; dr_hint "Backup › Schedule"; fi
+  fi
+  if notify_any 2>/dev/null; then dr_row 0 "Alerts" "a Telegram/notification channel is configured"; else dr_row 1 "Alerts" "no notification channel: you will not hear about a failure"; dr_hint "Monitor › Notifications"; fi
+  if chk_monitor 2>/dev/null; then dr_row 0 "Health monitor" "timer enabled"; else dr_row 1 "Health monitor" "not enabled"; dr_hint "Monitor › Health checks"; fi
+  for f in "$RW_DIR/.env" "$(bb_dir)/.env" "$SS_ETC/notify.conf" "$SS_ETC/main.conf" "$SS_ETC/bedolaga.conf" "$SS_ETC/update.token"; do
+    [[ -f $f ]] || continue
+    mode=$(stat -c %a "$f" 2>/dev/null)
+    case $mode in
+      600|400) : ;;
+      *) dr_row 1 "Secrets file mode" "$f is $mode (should be 600)"; dr_hint "chmod 600 $f" ;;
+    esac
+  done
+  [[ -d $SS_ETC ]] && { mode=$(stat -c %a "$SS_ETC" 2>/dev/null); [[ $mode == 700 ]] || { dr_row 1 "Config folder mode" "$SS_ETC is $mode (should be 700)"; dr_hint "chmod 700 $SS_ETC"; }; }
+  return 0
+}
+
+# ---------- run ----------
+dr_run() {
+  DR_N=(0 0 0); DR_IP=""
+  printf '\n  %sserver-setup %s · doctor · %s · %s%s\n' "$BOLD" "$VERSION" "$(hostname 2>/dev/null)" "$(date '+%Y-%m-%d %H:%M %Z')" "$RST"
+  dr_sys; dr_net; dr_docker; dr_containers; dr_nginx; dr_certs; dr_dns; dr_ports; dr_services; dr_logs; dr_backup
+  echo
+  if   (( DR_N[2] )); then err "${DR_N[2]} problem(s), ${DR_N[1]} warning(s), ${DR_N[0]} ok. Fix the [FAIL] lines first; each has the way to fix it under it."
+  elif (( DR_N[1] )); then warn "${DR_N[1]} warning(s), ${DR_N[0]} ok. Nothing is broken right now."
+  else ok "All ${DR_N[0]} checks are fine."; fi
+  (( DR_N[2] )) && return 2
+  (( DR_N[1] )) && return 1
+  return 0
+}
+
+dr_save_file() { echo "$SS_STATE/doctor-$(date +%Y%m%d-%H%M%S).txt"; }
+dr_strip() { sed -e 's/\x1b\[[0-9;?]*[A-Za-z]//g' -e 's/\r//g'; }
+
+dr_cli() {
+  local save=0 a rc f
+  for a in "$@"; do
+    case $a in
+      --save) save=1 ;;
+      --offline) DR_OFFLINE=1 ;;
+      *) err "Usage: --doctor [--save] [--offline]"; return 2 ;;
+    esac
+  done
+  if (( save )); then
+    f=$(dr_save_file); ss_dirs
+    local old; old=$(umask); umask 077
+    dr_run 2>&1 | dr_strip | tee "$f"; rc=${PIPESTATUS[0]}
+    umask "$old"
+    echo; info "Saved: $f (no secrets inside; safe to paste into a support request)"
+    return "$rc"
+  fi
+  dr_run
+}
+
+dr_task() {
+  section "Doctor"
+  info "Reads the whole server and changes nothing. This takes a few seconds."
+  dr_run
+  echo; info "Text version for a support request: ${BOLD}server-setup --doctor --save${RST}"
+  return 0
+}
+#<<END:doctor>>
+
 # ---------- OS detection ----------
 OS_FAMILY=""        # debian | rhel
 detect_os() {
@@ -8100,9 +9730,29 @@ task_update() {
 # ============================================================
 DOCKER_SKIP=0; DOCKER_TEST=0; DOCKER_GROUP=0
 
+# An earlier attempt (another script, the wrong distro name, an older version of this tool) can leave a Docker apt source
+# that points to a different distro than this machine, e.g. download.docker.com/linux/ubuntu on Debian trixie. Every
+# "apt update" then fails with 404 before the correct source can be written. Such files are moved aside (not deleted).
+docker_stale_repo_fix() {
+  local f d moved=0 mine="download.docker.com/linux/${OS_ID}"
+  d="$SS_STATE/docker-stale-repos"
+  for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f $f ]] || continue
+    grep -q 'download\.docker\.com' "$f" 2>/dev/null || continue
+    grep -qF "$mine" "$f" && continue
+    mkdir -p "$d" && mv -f "$f" "$d/$(basename "$f").$(date +%Y%m%d-%H%M%S)" && { echo "moved $f (it pointed to another distro) to $d"; moved=1; }
+  done
+  if [[ -f /etc/apt/sources.list ]] && grep -v '^[[:space:]]*#' /etc/apt/sources.list | grep 'download\.docker\.com' | grep -qvF "$mine"; then
+    mkdir -p "$d" && cp -a /etc/apt/sources.list "$d/sources.list.$(date +%Y%m%d-%H%M%S)"
+    sed -i "\\|download\\.docker\\.com|{\\|${mine}|!s|^[[:space:]]*deb|# disabled by server-setup: deb|}" /etc/apt/sources.list && echo "commented out Docker lines for another distro in /etc/apt/sources.list"
+  fi
+  return 0
+}
+
 docker_remove_conflicts() {
   local pkgs=(docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc)
   local installed
+  [[ ${OS_FAMILY:-debian} == debian ]] && docker_stale_repo_fix
   installed=$(dpkg --get-selections "${pkgs[@]}" 2>/dev/null | cut -f1)
   if [[ -n "$installed" ]]; then
     # shellcheck disable=SC2086
@@ -8284,8 +9934,8 @@ rw_prepare() {
     IFS= read -r v || v=""
     v=${v//[[:space:]]/}; v=${v,,}; v=${v#http://}; v=${v#https://}; v=${v%%/*}
     if [[ -z $v ]]; then RW_DOMAIN=""; break; fi
-    if [[ $v =~ $DOMAIN_RE ]]; then RW_DOMAIN=$v; break; fi
-    err "Invalid domain. Example: panel.example.com"
+    if ssl_ident_ok "$v"; then RW_DOMAIN=$v; break; fi
+    err "Invalid domain. Example: panel.example.com (a public IPv4 address also works, with a short-lived certificate)"
   done
 
   echo
@@ -8363,7 +10013,8 @@ rw_env_domain() {
 }
 
 ng_open_ufw() {
-  ufw allow 443/tcp && ufw allow 8443/tcp || return 1
+  if is_ip_ident "$NG_DOMAIN"; then ufw allow 443/tcp && ufw allow 80/tcp comment 'acme.sh IP certificate issue/renewal' || return 1
+  else ufw allow 443/tcp && acme_domain_ufw_allow || return 1; fi
   # With the Docker protection active, a published port also needs a "route allow".
   if grep -q '^# BEGIN UFW AND DOCKER$' "$FW_AFTER_RULES" 2>/dev/null; then
     ufw route allow proto tcp from any to any port 443
@@ -8380,6 +10031,41 @@ ng_install_deps() {
 # Email of the existing acme.sh account (empty if acme.sh is not set up yet)
 acme_account_email() {
   grep -m1 '^ACCOUNT_EMAIL=' /root/.acme.sh/account.conf 2>/dev/null | cut -d= -f2- | tr -d "'\" "
+}
+
+# ---------- how a DOMAIN certificate is validated ----------
+#  auto (default): http-01 on port 80 first; if that fails (or port 80 is taken), TLS-ALPN on port 8443.
+#  http          : http-01 on port 80 only (what every CA supports, and the most reliable).
+#  alpn          : TLS-ALPN on 8443 only (the Remnawave docs command; the CA must be able to reach 8443 -> 443).
+# IP addresses always use http-01 on port 80 (Let's Encrypt short-lived profile), whatever is set here.
+acme_mode() {
+  local m=${ACME_MODE:-}
+  [[ -n $m ]] || m=$(cfg_get "$MAIN_CONF" acme_mode auto)
+  case $m in http|alpn|auto) printf '%s' "$m" ;; *) printf 'auto' ;; esac
+}
+# ports a domain certificate needs, as a space separated list: "80 8443"
+acme_domain_ports() {
+  case $(acme_mode) in http) echo "80" ;; alpn) echo "8443" ;; *) echo "80 8443" ;; esac
+}
+# "80/tcp and 8443/tcp" for prompts
+acme_domain_ports_text() {
+  case $(acme_mode) in http) echo "80/tcp" ;; alpn) echo "8443/tcp" ;; *) echo "80/tcp and 8443/tcp" ;; esac
+}
+# At least one validation port must be free (auto needs only one of the two).
+acme_domain_ports_ok() {
+  case $(acme_mode) in
+    http) if port_in_use 80;   then err "Port 80 is already in use. It is needed for certificate issuance and renewal (http-01)."; return 1; fi ;;
+    alpn) if port_in_use 8443; then err "Port 8443 is already in use. It is needed for certificate issuance and renewal."; return 1; fi ;;
+    *)    if port_in_use 80 && port_in_use 8443; then err "Ports 80 and 8443 are both in use. One of them must be free for certificate issuance and renewal."; return 1; fi ;;
+  esac
+  return 0
+}
+# opens the validation ports of a domain certificate in UFW
+acme_domain_ufw_allow() {
+  local p
+  for p in $(acme_domain_ports); do
+    ufw allow "$p/tcp" comment 'acme.sh certificate issue/renewal' >/dev/null || return 1
+  done
 }
 
 # acme_install EMAIL
@@ -8402,11 +10088,51 @@ acme_install() {
 # Success means: both certificate files exist.
 acme_issue() {
   export HOME=/root
+  if is_ip_ident "$1"; then acme_issue_ip "$@"; return; fi
+  local mode rc=1; mode=$(acme_mode)
+  # http-01 on port 80 (needs socat for acme.sh's own listener)
+  if [[ $mode != alpn ]] && ! port_in_use 80; then
+    if command -v socat >/dev/null 2>&1 || pm_install socat; then
+      if ufw_is_active && ! ufw status 2>/dev/null | grep -qE '^80(/tcp)?[[:space:]]+ALLOW'; then
+        echo "warning: UFW is active and port 80/tcp is not allowed; http-01 validation will fail until it is"
+      fi
+      "$ACME_BIN" --issue --standalone --httpport 80 -d "$1" --key-file "$2" --fullchain-file "$3" \
+        ${4:+--reloadcmd "$4"} 2>&1 | acme_progress
+      rc=${PIPESTATUS[0]}
+      # rc 2 = "already issued, not due for renewal yet": fine, the next step copies the existing
+      # certificate to the target files (they may be missing after a reinstall).
+      (( rc == 0 || rc == 2 )) && return 0
+      [[ $mode == http ]] && return 1
+      echo "http-01 on port 80 failed; trying TLS-ALPN on port 8443 ..."
+    elif [[ $mode == http ]]; then
+      echo "socat is required for http-01 validation"; return 1
+    fi
+  elif [[ $mode == http ]]; then
+    echo "port 80 is in use: http-01 validation needs it"; return 1
+  fi
+  if port_in_use 8443; then echo "port 8443 is in use: TLS-ALPN validation needs it"; return 1; fi
   "$ACME_BIN" --issue --standalone -d "$1" --key-file "$2" --fullchain-file "$3" \
     --alpn --tlsport 8443 ${4:+--reloadcmd "$4"} 2>&1 | acme_progress
-  local rc=${PIPESTATUS[0]}
-  # rc 2 = "already issued, not due for renewal yet": fine, the next step copies the existing
-  # certificate to the target files (they may be missing after a reinstall).
+  rc=${PIPESTATUS[0]}
+  (( rc == 0 || rc == 2 ))
+}
+
+# Certificate for an IP address: Let's Encrypt only, "shortlived" profile, http-01 on port 80 (acme.sh standalone needs socat).
+# --days 3: acme.sh renews when 3 days are left, and its daily cron job is frequent enough for a 6-day certificate.
+acme_issue_ip() {
+  local ip=$1 key=$2 full=$3 reload=${4:-} rc
+  command -v socat >/dev/null 2>&1 || pm_install socat || { echo "socat is required for the IP certificate"; return 1; }
+  if ! "$ACME_BIN" --help 2>&1 | grep -q -- '--certificate-profile'; then
+    "$ACME_BIN" --upgrade 2>&1 | tail -n 3
+    "$ACME_BIN" --help 2>&1 | grep -q -- '--certificate-profile' || { echo "this acme.sh is too old for IP certificates (no --certificate-profile)"; return 1; }
+  fi
+  if port_in_use 80; then echo "port 80 is in use: the IP certificate is validated (and renewed) over port 80"; return 1; fi
+  if ufw_is_active && ! ufw status 2>/dev/null | grep -qE '^80(/tcp)?[[:space:]]+ALLOW'; then
+    echo "warning: UFW is active and port 80/tcp is not allowed; the validation will fail until it is"
+  fi
+  "$ACME_BIN" --issue --server letsencrypt --standalone --httpport 80 -d "$ip" --certificate-profile shortlived --days 3 \
+    --key-file "$key" --fullchain-file "$full" ${reload:+--reloadcmd "$reload"} 2>&1 | acme_progress
+  rc=${PIPESTATUS[0]}
   (( rc == 0 || rc == 2 ))
 }
 
@@ -8509,7 +10235,13 @@ server {
 }
 EOF
   sed -i "s/REPLACE_WITH_YOUR_DOMAIN/${NG_DOMAIN}/" "$f" || return 1
+  if is_ip_ident "$NG_DOMAIN"; then
+    # Clients send no hostname when they connect to an IP, so this site must be the default one; the "reject every other
+    # name" block would otherwise refuse them. Let's Encrypt IP certificates have no OCSP responder: stapling is dropped.
+    sed -i -e 's/ssl reuseport;/ssl reuseport default_server;/' -e '/^# Reject TLS handshakes/,$d' -e '/^    ssl_stapling/d' "$f" || return 1
+  fi
   ng_sub_reapply_conf     # keep the subscription page block if it was added before
+  bc_ng_reapply_conf      # keep the bedolaga-bot sites (cabinet, webhook) if they were added before
 }
 
 ng_write_compose() {
@@ -8538,6 +10270,7 @@ networks:
     external: true
 EOF
   ng_sub_reapply_compose  # keep the subscription page certificate mounts
+  bc_ng_reapply_compose   # keep the bedolaga-bot sites' mounts
 }
 
 ng_start() {
@@ -8568,10 +10301,6 @@ ng_prepare() {
     return 1
   fi
 
-  if port_in_use 8443; then
-    err "Port 8443 is already in use. It is needed for certificate issuance and renewal."
-    return 1
-  fi
   if port_in_use 443; then
     if docker inspect remnawave-nginx >/dev/null 2>&1; then
       warn "An existing 'remnawave-nginx' container was found; it will be recreated."
@@ -8582,11 +10311,16 @@ ng_prepare() {
   fi
 
   local d; d=$(rw_env_domain)
-  if [[ $d =~ $DOMAIN_RE ]] && confirm "Use the panel domain '${d}' for Nginx and SSL?" 0; then
+  if ssl_ident_ok "$d" && confirm "Use the panel address '${d}' for Nginx and SSL?" 0; then
     NG_DOMAIN=$d
   else
-    ask_domain "Domain for Nginx + SSL (e.g. panel.example.com)" || { info "Cancelled."; return 1; }
+    ask_ssl_target "Domain for Nginx + SSL (e.g. panel.example.com)" || { info "Cancelled."; return 1; }
     NG_DOMAIN=$REPLY_DOMAIN
+  fi
+  if is_ip_ident "$NG_DOMAIN"; then
+    if port_in_use 80; then err "Port 80 is already in use. An IP certificate is validated (and renewed) over port 80."; return 1; fi
+  else
+    acme_domain_ports_ok || return 1
   fi
 
   case "$NG_DOMAIN" in
@@ -8599,15 +10333,30 @@ ng_prepare() {
   NG_EMAIL=$REPLY_EMAIL
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    warn "UFW is active; ports 443 and 8443 must be open."
-    confirm "Open 443/tcp and 8443/tcp in UFW now?" 0 && NG_UFW=1
+    if is_ip_ident "$NG_DOMAIN"; then
+      warn "UFW is active; ports 443 and 80 must be open."
+      confirm "Open 443/tcp and 80/tcp in UFW now?" 0 && NG_UFW=1
+    else
+      warn "UFW is active; ports 443 and $(acme_domain_ports_text) must be open."
+      confirm "Open 443/tcp and $(acme_domain_ports_text) in UFW now?" 0 && NG_UFW=1
+    fi
   fi
 
   echo
-  info "Domain      : ${BOLD}${NG_DOMAIN}${RST}"
+  if is_ip_ident "$NG_DOMAIN"; then
+    info "IP address  : ${BOLD}${NG_DOMAIN}${RST}  (Let's Encrypt short-lived certificate)"
+  else
+    info "Domain      : ${BOLD}${NG_DOMAIN}${RST}"
+  fi
   info "Email       : ${BOLD}${NG_EMAIL}${RST}"
   info "Install dir : ${BOLD}${NG_DIR}${RST}"
-  warn "The DNS A record of ${NG_DOMAIN} must already point to this server."
+  if is_ip_ident "$NG_DOMAIN"; then
+    warn "The certificate lasts about 6 days; acme.sh renews it every 3-4 days over port 80, which must stay free and open."
+    warn "Anyone who opens https://${NG_DOMAIN}/ reaches the panel login: the 'reject unknown host names' protection is switched off, because clients send no host name for an IP."
+    warn "Only one site can use the bare IP; other sites (subscription page, cabinet) keep their own domains."
+  else
+    warn "The DNS A record of ${NG_DOMAIN} must already point to this server."
+  fi
   echo
   confirm "Start installation?" 0 || { info "Cancelled."; return 1; }
   return 0
@@ -8617,7 +10366,7 @@ ng_count() { echo $(( 8 + NG_UFW )); }
 
 ng_exec() {
   if (( NG_UFW )); then
-    run "Opening ports 443 and 8443 in UFW"       ng_open_ufw      || return 1
+    run "Opening the ports in UFW"                  ng_open_ufw      || return 1
   fi
   run "Installing cron and socat"                 ng_install_deps  || return 1
   run "Installing acme.sh"                        ng_install_acme  || return 1
@@ -8634,7 +10383,8 @@ ng_summary() {
   echo
   ok "Nginx is running with SSL for ${NG_DOMAIN}"
   info "Open ${BOLD}https://${NG_DOMAIN}${RST} to reach the panel login page."
-  info "acme.sh renews the certificate automatically; keep port 8443 open and free."
+  if is_ip_ident "$NG_DOMAIN"; then info "acme.sh renews the IP certificate automatically every 3-4 days; keep port 80 open and free."
+  else info "acme.sh renews the certificate automatically; keep port $(acme_domain_ports_text) open and free (validation method: $(acme_mode))."; fi
 }
 
 task_nginx() {
@@ -8857,17 +10607,22 @@ sp_nginx_conf() {
 
 sp_nginx_compose() { ng_sub_compose_apply; }
 
+# nginx -t in a throw-away container with EVERY certificate file in the Nginx folder (and the cabinet's web folder) mounted,
+# so sites added by other tasks (subscription page, bedolaga cabinet / webhook) never make the test fail.
+ng_test_conf() {
+  local img f w=/srv/cabinet; local -a v=()
+  img=$(awk '$1=="image:" {print $2; exit}' "$NG_DIR/docker-compose.yml")
+  v+=(-v "$NG_DIR/nginx.conf:/etc/nginx/conf.d/default.conf:ro")
+  for f in "$NG_DIR"/*.pem "$NG_DIR"/*.key; do [[ -f $f ]] && v+=(-v "$f:/etc/nginx/ssl/${f##*/}:ro"); done
+  declare -F bc_web >/dev/null && w=$(bc_web)
+  [[ -d $w ]] && v+=(-v "$w:$w:ro")
+  docker run --rm --network remnawave-network "${v[@]}" "${img:-nginx:1.30}" nginx -t
+}
+
 # Validate the new config in a throw-away container BEFORE touching the live proxy.
 sp_nginx_test() {
-  local img rc
-  img=$(awk '$1=="image:" {print $2; exit}' "$NG_DIR/docker-compose.yml")
-  docker run --rm --network remnawave-network \
-    -v "$NG_DIR/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
-    -v "$NG_DIR/fullchain.pem:/etc/nginx/ssl/fullchain.pem:ro" \
-    -v "$NG_DIR/privkey.key:/etc/nginx/ssl/privkey.key:ro" \
-    -v "$NG_DIR/subdomain_fullchain.pem:/etc/nginx/ssl/subdomain_fullchain.pem:ro" \
-    -v "$NG_DIR/subdomain_privkey.key:/etc/nginx/ssl/subdomain_privkey.key:ro" \
-    "${img:-nginx:1.30}" nginx -t; rc=$?
+  local rc
+  ng_test_conf; rc=$?
   if (( rc != 0 )); then
     echo "New Nginx config is invalid, restoring the previous files (the live proxy was not touched)."
     sp_restore_nginx
@@ -8897,9 +10652,7 @@ sp_prepare() {
     err "Nginx for Remnawave not found. Run 'Nginx Proxy + SSL' first (this follows the Nginx variant of the docs)."
     return 1
   fi
-  if port_in_use 8443; then
-    err "Port 8443 is already in use. It is needed for certificate issuance and renewal."; return 1
-  fi
+  acme_domain_ports_ok || return 1
   if [[ -f "$SP_DIR/docker-compose.yml" ]]; then
     warn "A subscription page already exists in ${SP_DIR}. Its files will be backed up and replaced."
     confirm "Continue?" || { info "Cancelled."; return 1; }
@@ -9022,7 +10775,8 @@ rn_open_ufw() {
     ufw allow from "$RN_PANEL_IP" to any port "$RN_PORT" proto tcp comment 'Remnawave node API (panel only)' || return 1
   fi
   if (( RN_OPEN8443 )); then
-    ufw allow 8443/tcp comment 'acme.sh certificate issue/renewal' || return 1
+    if is_ip_ident "$RN_DOMAIN"; then ufw allow 80/tcp comment 'acme.sh IP certificate issue/renewal' || return 1
+    else acme_domain_ufw_allow || return 1; fi
   fi
   return 0
 }
@@ -9122,12 +10876,14 @@ rn_prepare() {
   # ---- SSL in /opt/remnanode/tls ----
   if confirm "Get an SSL certificate for this node (saved in ${RN_DIR}/tls)?" 0; then
     RN_SSL=1
-    if port_in_use 8443; then
-      err "Port 8443 is already in use. It is needed for certificate issuance and renewal."; return 1
-    fi
-    ask_domain "Node domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
+    ask_ssl_target "Node domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
     RN_DOMAIN=$REPLY_DOMAIN
-    zone_check "$RN_DOMAIN" || { info "Cancelled."; return 1; }
+    if is_ip_ident "$RN_DOMAIN"; then
+      port_in_use 80 && { err "Port 80 is already in use. An IP certificate is validated (and renewed) over port 80."; return 1; }
+    else
+      acme_domain_ports_ok || return 1
+      zone_check "$RN_DOMAIN" || { info "Cancelled."; return 1; }
+    fi
     RN_EMAIL=$(acme_account_email)
     if [[ -z $RN_EMAIL && ! -x $ACME_BIN ]]; then
       ask_email "Email for the SSL certificate account" || { info "Cancelled."; return 1; }
@@ -9154,7 +10910,8 @@ rn_prepare() {
       done
     fi
     if (( RN_SSL )); then
-      confirm "Open 8443/tcp in UFW for certificate issuance and renewal?" 0 && RN_OPEN8443=1
+      if is_ip_ident "$RN_DOMAIN"; then confirm "Open 80/tcp in UFW for the IP certificate (issuance and renewal)?" 0 && RN_OPEN8443=1
+      else confirm "Open $(acme_domain_ports_text) in UFW for certificate issuance and renewal?" 0 && RN_OPEN8443=1; fi
     fi
     if [[ -n $RN_PANEL_IP ]] || (( RN_OPEN8443 )); then RN_UFW=1; fi
     echo
@@ -9261,7 +11018,7 @@ pd_nginx_ready() {
   docker inspect remnawave-nginx >/dev/null 2>&1 || return 1
   [[ -s "$NG_DIR/fullchain.pem" ]] || return 1
   openssl x509 -in "$NG_DIR/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1 || return 1
-  openssl x509 -in "$NG_DIR/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -qF "DNS:$1"
+  openssl x509 -in "$NG_DIR/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -qE "(DNS:|IP Address:)${1//./\\.}(,|\$)"
 }
 
 task_panel_domain() {
@@ -9274,7 +11031,7 @@ task_panel_domain() {
   fi
   local cur sub=""; cur=$(rw_env_domain)
   [[ -f "$NG_SUB_FILE" ]] && sub=$(tr -d ' \r\n' < "$NG_SUB_FILE")
-  if [[ $cur =~ $DOMAIN_RE ]]; then
+  if ssl_ident_ok "$cur"; then
     info "Current panel domain: ${BOLD}${cur}${RST}"
   else
     info "No panel domain is set yet (FRONT_END_DOMAIN=${cur:-empty}). The panel works, but only on 127.0.0.1:3000."
@@ -9283,7 +11040,7 @@ task_panel_domain() {
   echo
   local ok_d=0
   while (( ! ok_d )); do
-    ask_domain "Panel domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
+    ask_ssl_target "Panel domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
     if [[ -n $sub && $REPLY_DOMAIN == "$sub" ]]; then
       err "That is the subscription domain. The panel needs its own domain."
     else
@@ -9311,7 +11068,7 @@ task_panel_domain() {
 }
 
 ns_exec() {
-  if (( RN_UFW )); then run "Opening port 8443 in UFW"  rn_open_ufw || return 1; fi
+  if (( RN_UFW )); then run "Opening the ports in UFW"   rn_open_ufw || return 1; fi
   run "Installing cron and socat"                 ng_install_deps  || return 1
   run "Installing acme.sh"                        acme_install "$RN_EMAIL" || return 1
   run "Issuing SSL certificate for ${RN_DOMAIN}"  rn_issue_cert    || return 1
@@ -9333,28 +11090,35 @@ task_node_ssl() {
   info "Adds an SSL certificate to a node that is already installed. The compose file is kept (SECRET_KEY untouched),"
   info "only the tls/ mount is added, then the node container restarts."
   echo
-  if port_in_use 8443; then
-    err "Port 8443 is already in use. It is needed for certificate issuance and renewal."; return 1
-  fi
   if [[ -s "$RN_DIR/tls/fullchain.pem" ]]; then
-    warn "A certificate already exists in ${RN_DIR}/tls. It will be replaced by the new domain's certificate."
+    warn "A certificate already exists in ${RN_DIR}/tls. It will be replaced by the new certificate."
     confirm "Continue?" || { info "Cancelled."; return 1; }
     echo
   fi
-  ask_domain "Node domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
+  ask_ssl_target "Node domain (its DNS A record must point to THIS server)" || { info "Cancelled."; return 1; }
   RN_DOMAIN=$REPLY_DOMAIN
-  zone_check "$RN_DOMAIN" || { info "Cancelled."; return 1; }
+  if is_ip_ident "$RN_DOMAIN"; then
+    port_in_use 80 && { err "Port 80 is already in use. An IP certificate is validated (and renewed) over port 80."; return 1; }
+  else
+    acme_domain_ports_ok || return 1
+    zone_check "$RN_DOMAIN" || { info "Cancelled."; return 1; }
+  fi
   RN_EMAIL=$(acme_account_email)
   if [[ -z $RN_EMAIL && ! -x $ACME_BIN ]]; then
     ask_email "Email for the SSL certificate account" || { info "Cancelled."; return 1; }
     RN_EMAIL=$REPLY_EMAIL
   fi
   if ufw_is_active; then
-    confirm "Open 8443/tcp in UFW for certificate issuance and renewal?" 0 && { RN_OPEN8443=1; RN_UFW=1; }
+    if is_ip_ident "$RN_DOMAIN"; then confirm "Open 80/tcp in UFW for the IP certificate (issuance and renewal)?" 0 && { RN_OPEN8443=1; RN_UFW=1; }
+    else confirm "Open $(acme_domain_ports_text) in UFW for certificate issuance and renewal?" 0 && { RN_OPEN8443=1; RN_UFW=1; }; fi
   fi
   echo
-  info "Domain      : ${BOLD}${RN_DOMAIN}${RST}  →  ${RN_DIR}/tls/{fullchain.pem,privkey.key}"
-  warn "The DNS A record of ${RN_DOMAIN} must already point to this server."
+  info "Certificate : ${BOLD}${RN_DOMAIN}${RST}  →  ${RN_DIR}/tls/{fullchain.pem,privkey.key}"
+  if is_ip_ident "$RN_DOMAIN"; then
+    warn "IP certificate: valid about 6 days, renewed every 3-4 days over port 80 (keep it free and open); the node restarts at each renewal."
+  else
+    warn "The DNS A record of ${RN_DOMAIN} must already point to this server."
+  fi
   warn "The node container restarts (a few seconds without traffic)."
   echo
   confirm "Start?" 0 || { info "Cancelled."; return 1; }
@@ -9365,6 +11129,7 @@ task_node_ssl() {
   if (( rc == 0 )); then
     echo
     ok "Certificate for ${RN_DOMAIN} is in ${RN_DIR}/tls (acme.sh renews it and restarts the node)."
+    is_ip_ident "$RN_DOMAIN" && info "Clients must connect to the IP address itself for this certificate to match."
     info "Use ${RN_DIR}/tls/fullchain.pem and privkey.key in your Xray config."
   fi
 }
@@ -9375,7 +11140,11 @@ dm_cert_row() {   # label domain certfile
   if [[ -z $dom ]]; then printf '  %s○%s %-14s %snot set%s\n' "$GRY" "$RST" "$label" "$GRY" "$RST"; return; fi
   if [[ -s $f ]] && end=$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2); then
     days=$(( ( $(date -d "$end" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
-    if (( days >= 15 )); then printf '  %s●%s %-14s %-32s %scert valid, %d days left%s\n' "$GRN" "$RST" "$label" "$dom" "$GRY" "$days" "$RST"
+    if is_ip_ident "$dom"; then
+      if (( days >= 1 )); then printf '  %s●%s %-14s %-32s %sIP cert (short-lived), %d days left, renewed every 3-4 days%s\n' "$GRN" "$RST" "$label" "$dom" "$GRY" "$days" "$RST"
+      elif (( days >= 0 )); then printf '  %s●%s %-14s %-32s %sIP cert expires within a day: check port 80 and acme.sh%s\n' "$YEL" "$RST" "$label" "$dom" "$YEL" "$RST"
+      else printf '  %s●%s %-14s %-32s %scert EXPIRED%s\n' "$RED" "$RST" "$label" "$dom" "$RED" "$RST"; fi
+    elif (( days >= 15 )); then printf '  %s●%s %-14s %-32s %scert valid, %d days left%s\n' "$GRN" "$RST" "$label" "$dom" "$GRY" "$days" "$RST"
     elif (( days >= 0 )); then printf '  %s●%s %-14s %-32s %scert expires in %d days%s\n' "$YEL" "$RST" "$label" "$dom" "$YEL" "$days" "$RST"
     else printf '  %s●%s %-14s %-32s %scert EXPIRED%s\n' "$RED" "$RST" "$label" "$dom" "$RED" "$RST"; fi
   else
@@ -9386,10 +11155,10 @@ dm_cert_row() {   # label domain certfile
 task_domains_status() {
   section "Domains & certificates"
   local pd sd="" nd=""
-  pd=$(rw_env_domain); [[ $pd =~ $DOMAIN_RE ]] || pd=""
+  pd=$(rw_env_domain); ssl_ident_ok "$pd" || pd=""
   [[ -f "$NG_SUB_FILE" ]] && sd=$(tr -d ' \r\n' < "$NG_SUB_FILE")
   if [[ -s "$RN_DIR/tls/fullchain.pem" ]]; then
-    nd=$(openssl x509 -in "$RN_DIR/tls/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^, ]*' | head -1 | cut -d: -f2)
+    nd=$(openssl x509 -in "$RN_DIR/tls/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE '(DNS:|IP Address:)[^, ]*' | head -1 | cut -d: -f2)
   fi
   dm_cert_row "Panel"        "$pd" "$NG_DIR/fullchain.pem"
   dm_cert_row "Subscription" "$sd" "$NG_DIR/subdomain_fullchain.pem"
@@ -9404,12 +11173,35 @@ task_domains_status() {
   fi
 }
 
+# ---------- how domain certificates are validated (auto | http | alpn) ----------
+task_acme_mode() {
+  section "Certificate validation method"
+  info "Now: ${BOLD}$(acme_mode)${RST}.  IP certificates always use port 80 (http-01), whatever you pick."
+  local -a items=("auto" "http" "alpn")
+  local -a descs=(
+    "http-01 on port 80 first, TLS-ALPN on 8443 as the fallback (recommended)"
+    "http-01 on port 80 only; every CA supports it; port 80 must be free and open"
+    "TLS-ALPN on 8443 only (the command of the Remnawave docs); the CA reaches it only if 8443 is forwarded from 443")
+  local def=0; [[ $(acme_mode) == http ]] && def=1; [[ $(acme_mode) == alpn ]] && def=2
+  choose "Validation method for domain certificates" items descs "$def"
+  ss_dirs; cfg_set "$MAIN_CONF" acme_mode "${items[MENU_SEL]}" && ok "Saved: ${items[MENU_SEL]}. The next certificate (and its renewals) use it."
+  info "Certificates that exist keep the method they were issued with; re-issue one to change it."
+}
+cli_acme_mode() {
+  case ${1:-show} in
+    show) acme_mode; echo ;;
+    auto|http|alpn) ss_dirs; cfg_set "$MAIN_CONF" acme_mode "$1" && ok "Validation method: $1" ;;
+    *) err "Usage: --acme-mode [auto|http|alpn]"; return 1 ;;
+  esac
+}
+
 dm_menu() {
-  local -a items=("Panel domain" "Node SSL (add later)" "Domains & certificates" "Back")
+  local -a items=("Panel domain" "Node SSL (add later)" "Domains & certificates" "Validation method" "Back")
   local -a descs=(
     "Set or change the panel domain without reinstalling, then Nginx + SSL"
     "Get a certificate for a node that was installed without one (compose is kept)"
     "Which domains exist, certificate state and days left"
+    "How domain certificates are validated: port 80, port 8443 or both (auto)"
     "Return to the main screen")
   while true; do
     banner compact
@@ -9422,6 +11214,7 @@ dm_menu() {
       0) task_panel_domain;   pause ;;
       1) task_node_ssl;       pause ;;
       2) task_domains_status; pause ;;
+      3) task_acme_mode;      pause ;;
       *) UI_COLLECT_AT=-999; return 0 ;;
     esac
     UI_COLLECT_AT=-999
@@ -11051,7 +12844,7 @@ ui_status() {
   ui_status_cont node  remnanode                   "${RN_DIR:-/opt/remnanode}"
   if [[ -f "${RW_DIR:-/opt/remnawave}/.env" ]]; then
     local pdom; pdom=$(rw_env_domain)
-    if [[ $pdom =~ $DOMAIN_RE ]]; then MI_BADGE[domains]="${g} ${pdom:0:24}"; else MI_BADGE[domains]="${YEL}○ no panel domain"; fi
+    if ssl_ident_ok "$pdom"; then MI_BADGE[domains]="${g} ${pdom:0:24}"; else MI_BADGE[domains]="${YEL}○ no panel domain"; fi
   fi
   if (( UI_UFW )); then MI_BADGE[fw]="${g} active";   MI_OK[fw]=1; else MI_BADGE[fw]="${YEL}○ inactive"; fi
   if (( UI_F2B )); then MI_BADGE[ssh]="${g} fail2ban on"; MI_OK[ssh]=1; else MI_BADGE[ssh]="${d} fail2ban off"; fi
@@ -11103,6 +12896,7 @@ main_menu() {
   local -a tabs=() mi=()
   ui_gfx_init
   ui_alt_on
+  if (( ${SS_DRY:-0} )); then ui_toast warn "DRY RUN: install tasks only list their steps, nothing is changed"; fi
   while true; do
     reg_build tabs mi
     banner
@@ -11123,6 +12917,9 @@ main_menu() {
 # Run only when executed, not when sourced (lets the functions be tested).
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   register_builtin_tasks
+  _args=(); for _a in "$@"; do if [[ $_a == --dry-run ]]; then SS_DRY=1; else _args+=("$_a"); fi; done
+  set -- "${_args[@]}"
+  if (( ${SS_DRY:-0} )); then dry_on; fi
   if (( $# > 0 )); then cli_main "$@"; exit $?; fi
   require_tty
   ui_ascii_reexec "$@"

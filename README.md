@@ -1,6 +1,6 @@
 # Server Setup Toolkit — راهنمای کامل
 
-نسخه راهنما: ۲.۲.۰
+نسخه راهنما: ۲.۶.۰
 
 یک ابزار تعاملی (و در عین حال قابل‌اجرا با دستور) برای آماده‌سازی، امن‌سازی، راه‌اندازی و نگهداری سرورهای VPN روی **Ubuntu و Debian**. تمرکز اصلی روی **Remnawave** است (پنل، نود، صفحه اشتراک، Nginx + SSL)، ولی بیشتر بخش‌ها (فایروال، SSH، بکاپ، مانیتورینگ، سرعت) برای هر سروری مفیدند.
 
@@ -28,6 +28,9 @@
    - [تب Backup](#تب-backup)
    - [تب Monitor](#تب-monitor)
    - [تب Manage](#تب-manage)
+     - [bedolaga-bot](#61-bedolaga-bot)
+     - [Cabinet (کابینت وب)](#62-cabinet-کابینت-وب)
+   - [Doctor و Dry-run](#doctor-و-dry-run)
    - [تب More](#تب-more)
 7. [دستورهای خط فرمان](#7-دستورهای-خط-فرمان)
 8. [فایل‌ها، مسیرها و تایمرها](#8-فایلها-مسیرها-و-تایمرها)
@@ -388,6 +391,7 @@ sudo server-setup
 - **چه می‌کند:** گواهی را با acme.sh می‌گیرد (پورت 8443 برای صدور/تمدید)، Nginx را روی 443 با پیکربندی «پنل محافظت‌شده» اجرا می‌کند و تمدید خودکار را تنظیم می‌کند. می‌پرسد 443 و 8443 در UFW باز شوند یا نه.
 - **پیش‌نیاز:** پنل نصب و در حال اجرا؛ رکورد A دامنه درست؛ پورت 443 آزاد.
 - **توجه:** ZeroSSL دامنه‌های `.ru/.su/.рф` را پشتیبانی نمی‌کند (هشدار داده می‌شود).
+- **دامنه یا IP:** هر جا ابزار گواهی می‌خواهد (Nginx پنل، گواهی نود، تغییر دامنه‌ی پنل، نصب پنل) اول می‌پرسد: «دامنه» یا «آی‌پی همین سرور». جزئیات در بخش «SSL برای IP».
 
 #### Subscription Page
 - **چه می‌کند:** صفحه اشتراک را روی دامنه جدا (باید با دامنه پنل **فرق** داشته باشد) اجرا می‌کند، گواهی جدا می‌گیرد و به Nginx اضافه می‌کند؛ `SUB_PUBLIC_DOMAIN` پنل را به آن تغییر می‌دهد.
@@ -401,6 +405,7 @@ sudo server-setup
 - **Panel domain:** دامنه پنل را بدون نصب مجدد عوض یا تنظیم می‌کند (رمزها و داده‌ها دست نمی‌خورند؛ فقط `.env` و ریستارت پنل)، بعد پیشنهاد Nginx + SSL.
 - **Node SSL:** برای نودی که بدون گواهی نصب شده؛ compose حفظ می‌شود (SECRET_KEY دست‌نخورده)، فقط mount مربوط به `tls/` اضافه می‌شود.
 - **Domains & certificates:** همه دامنه‌ها، وضعیت گواهی و روزهای باقی‌مانده.
+- **Validation method:** روش اعتبارسنجی گواهی **دامنه** (`auto` / `http` / `alpn`)؛ جزئیات در بخش «روش اعتبارسنجی گواهی دامنه» پایین‌تر. همان با `server-setup --acme-mode [auto|http|alpn]`.
 
 #### Reality & selfsteal
 زیرمنو با دو آیتم.
@@ -584,6 +589,164 @@ sudo server-setup
 | **Logs** | مرور آخرین خطوط یا دنبال کردن زنده، برای هر کانتینر پشته. |
 | **Resources & disk** | CPU، حافظه و شبکه هر کانتینر؛ مصرف دیسک Docker و آنچه پاک‌شدنی است. |
 | **Uninstall a component** | اول بکاپ، بعد توقف و حذف. حجم‌های داده می‌مانند مگر بخواهید (`--volumes`)؛ فایل‌ها به پوشه «سطل» می‌روند نه نابودی کامل. `--uninstall <جزء> [--volumes] [--no-backup] --yes` |
+| **bedolaga-bot** | ربات تلگرام Remnawave-Bot؛ نصب، تنظیم `.env`، اجرا، لاگ، آپدیت، بکاپ. توضیح کامل در [بخش ۶.۱](#61-bedolaga-bot). `--bedolaga` |
+
+### 6.1 bedolaga-bot
+
+منوی **Manage ‹ bedolaga-bot** ربات [Remnawave-Bot](https://github.com/shoreshvan/Remnawave-Bot) را دقیقاً با همان ترتیب دستی شما نصب و مدیریت می‌کند. نشان کنار منو یکی از این‌هاست: `not installed` / `installed, not started` / `running` / وضعیت دیگر کانتینر.
+
+**نصب راهنما‌شده (Install guided)** — به همین ترتیب:
+
+1. **پیش‌نیاز:** اگر Docker (با compose) یا git نباشد نصب را پیشنهاد می‌دهد.
+2. **کلون:** پیش‌فرض `https://github.com/shoreshvan/Remnawave-Bot.git` در `/opt/bedolaga-bot` (هر دو را می‌توانید عوض کنید؛ فقط آدرس `https://`). اگر پوشه پر و کلون نباشد، چیزی را خراب نمی‌کند و رد می‌شود.
+3. **ورود به پوشه و ساخت دایرکتوری‌ها:**
+   `mkdir -p ./logs ./data ./data/backups ./data/referral_qr`
+   `chmod -R 755 ./logs ./data`
+   `sudo chown -R 1000:1000 ./logs ./data`
+   (ابزار پوشه‌های `./uploads` و `./locales` را هم که compose مونت می‌کند اضافه می‌کند.)
+4. **`cp .env.example .env`** — فقط اگر `.env` از قبل نباشد؛ فایل موجود هرگز بازنویسی نمی‌شود. دسترسی فایل ۶۰۰ است.
+5. **ویزارد تنظیمات** (به‌جای `nano .env`؛ بعداً هم از «Settings wizard» قابل اجراست):
+   `BOT_TOKEN` (ورودی مخفی)، `ADMIN_IDS`، `BOT_RUN_MODE` (webhook یا polling)، `WEBHOOK_URL` (مثلاً `https://hooks.domain.com`)، `WEBHOOK_PATH` (پیش‌فرض `/webhook`)، `WEBHOOK_SECRET_TOKEN` (خودکار ساخته می‌شود)، `WEB_API_ENABLED`، `WEB_API_PORT` (۸۰۸۰)، `WEB_API_ALLOWED_ORIGINS`، `WEB_API_DEFAULT_TOKEN` (خودکار)، `REMNAWAVE_API_URL`، `REMNAWAVE_API_KEY`.
+   هر مقدار اعتبارسنجی می‌شود؛ رمزها هرگز کامل چاپ نمی‌شوند. اگر `.env.example` حاوی کلیدی باشد که ویزارد نمی‌شناسد، دست‌نخورده می‌ماند.
+6. **اجرا:** `docker compose -f docker-compose.local.yml up -d --build` (فایل compose را از «Start · stop ‹ Compose file» می‌توانید به `docker-compose.yml` عوض کنید). بعد از اجرا پیشنهاد دیدن لاگ (`docker compose logs -f`) می‌دهد.
+
+**بقیه آیتم‌ها**
+
+| آیتم | کار |
+|---|---|
+| Status | پوشه، نسخه (git)، وضعیت کانتینرها، و تست `/health` با هدر `X-API-Key` (توکن فقط از stdin به curl می‌رود، نه آرگومان). |
+| Cabinet (web) | زیرمنوی کابینت وب؛ بخش [۶.۲](#62-cabinet-کابینت-وب). |
+| Edit .env by hand | تنظیم/جستجو/غیرفعال/بازگرداندن به مقدار نمونه‌ی هر کلید از حدود ۵۰۰ کلید `.env.example`، باز کردن ویرایشگر (با بررسی خطوط نامعتبر)، و بازگردانی از ۱۰ نسخه‌ی آخر `.env.bak-*`. کلید رمزی در نمایش ماسک می‌شود. |
+| Start · stop · restart | build+start، restart، **Apply .env changes**، stop، down (داده‌ها می‌مانند). ⚠️ `docker compose restart` فایل `.env` را دوباره **نمی‌خواند**؛ بعد از هر تغییر در `.env` گزینه‌ی «Apply .env changes» (ساخت دوباره‌ی کانتینر bot) را بزنید. |
+| Logs | دنبال کردن زنده، ۲۰۰ خط آخر، فقط سرویس bot. |
+| Update | `git fetch` ← نمایش کامیت‌های جدید ← تأیید ← بکاپ `.env` ← `git pull --ff-only` ← rebuild. اگر حجم قدیمی PostgreSQL 15 باشد هشدار می‌دهد قبل از شروع `make pg-upgrade` را اجرا کنید. |
+| Webhook & reverse proxy | وضعیت ثبت‌شده‌ی webhook در تلگرام (`getWebhookInfo`)، بلوک Nginx آماده‌ی کپی، **«Create the Nginx site for me»** (گواهی SSL + سرور بلاک در Nginx پنل، با تست قبل از اعمال)، تست Web API. |
+| Backup | آرشیو `.env` + `data` + `uploads` + `locales` و dump پایگاه داده (`pg_dump`) در `/var/lib/server-setup/bedolaga-backups` (دسترسی ۷۰۰/۶۰۰). |
+| Remove | کانتینرها را پایین می‌آورد؛ حجم‌های داده فقط اگر کلمه‌ی `DELETE` را تایپ کنید پاک می‌شوند. |
+
+**وب‌هوک و دامنه:** ربات در حالت webhook همان وب‌سرور Web API را استفاده می‌کند و پورتش فقط روی `127.0.0.1` باز است. دامنه‌ی `hooks…` باید در DNS به این سرور اشاره کند؛ بعد «Webhook & reverse proxy › Create the Nginx site for me» گواهی SSL می‌گیرد، یک سرور بلاک (همه‌ی مسیرها به `remnawave_bot:PORT` روی شبکه‌ی `remnawave-network`) در Nginx پنل می‌گذارد، آن را در یک کانتینر موقت تست می‌کند و فقط بعد از موفق بودن تست Nginx را دوباره می‌سازد (چند ثانیه قطعی پنل). اگر Nginx پنل را دوباره نصب کنید، این سایت‌ها خودکار برمی‌گردند. اگر Nginx دیگری دارید، «Nginx block to copy» همان بلوک را چاپ می‌کند.
+
+**هشدار امنیتی:** اگر `WEB_API_BIND=0.0.0.0` بگذارید، Docker پورت را از UFW رد می‌کند و Web API روی اینترنت باز می‌شود؛ «Settings wizard» و `bb_issues` این را گوشزد می‌کنند.
+
+
+### 6.2 Cabinet (کابینت وب)
+
+زیرمنوی **Manage ‹ bedolaga-bot ‹ Cabinet (web)** رابط وب [bedolaga-cabinet](https://github.com/BEDOLAGA-DEV/bedolaga-cabinet) را نصب می‌کند: **روش ب** مستندات (ساخت از سورس). همه‌چیز روی **یک سرور** است: پنل، ربات، و کابینت؛ Nginx پنل (`remnawave-nginx`) فایل‌های کابینت را سرو می‌کند و `/api/*` را به ربات می‌فرستد.
+
+**معماری:** `مرورگر → remnawave-nginx → /api/* → remnawave_bot:8080` و `/* → /srv/cabinet` (فایل‌های ثابت). کابینت فقط فایل استاتیک است؛ خودش سرور ندارد.
+
+**نصب راهنما‌شده (Install guided)** — به همین ترتیب:
+
+| مرحله | کار |
+|---|---|
+| پیش‌نیاز | ربات باید نصب باشد (و نسخه‌اش ≥ v3.33.0). Docker و git را در صورت نبودن نصب می‌کند. هشدار اگر RAM کمتر از ۱٫۵ گیگ باشد (ساخت Node حافظه می‌خواهد). |
+| سؤال‌ها | آدرس مخزن کابینت (پیش‌فرض مخزن رسمی؛ **هر `https://` دلخواه، مثلاً فورک خودتان**)، پوشه‌ی سورس (`/opt/bedolaga-cabinet`)، پوشه‌ی سرو (`/srv/cabinet`)، username ربات (از تلگرام با `getMe` پیشنهاد می‌شود)، نام و لوگو، دامنه‌ی کابینت، آیا دکمه‌ی mini app ربات به کابینت اشاره کند. |
+| ۱ | `git clone` مخزن کابینت |
+| ۲ | `cp .env.example .env` و تنظیم `VITE_API_URL=/api`، `VITE_TELEGRAM_BOT_USERNAME`، `VITE_APP_NAME`، `VITE_APP_LOGO` |
+| ۳ | `docker compose build cabinet-frontend` (چند دقیقه) |
+| ۴ | `docker compose create` ← `docker cp cabinet_frontend:/usr/share/nginx/html/. ./cabinet-dist/` ← `docker compose rm -sf` |
+| ۵ | کپی `cabinet-dist` به `/srv/cabinet` (پوشه‌ی غیرخالی که ساخته‌ی این ابزار نیست رد می‌شود) |
+| ۶ | گواهی SSL برای دامنه، سرور بلاک در `nginx.conf`، mount گواهی و `/srv/cabinet` در compose، تست در کانتینر موقت، ساخت دوباره‌ی Nginx |
+| ۷ | `.env` ربات: `CABINET_ENABLED=true`، `CABINET_URL`، `CABINET_ALLOWED_ORIGINS`، `CABINET_JWT_SECRET` (تصادفی، فقط اگر خالی بود) و اختیاری `MINIAPP_CUSTOM_URL`؛ سپس کانتینر bot دوباره ساخته می‌شود |
+| پایان | چک زنده‌ی `https://دامنه/` و `/api/cabinet/branding` و یادآوری BotFather |
+
+**بعد از نصب، یک کار دستی لازم است:** در @BotFather: `Bot Settings › Domain` را روی دامنه‌ی کابینت بگذارید، وگرنه ورود با تلگرام کار نمی‌کند.
+
+**بقیه‌ی آیتم‌ها**
+
+| آیتم | کار |
+|---|---|
+| Status | مخزن، نسخه، تعداد فایل‌های منتشرشده و زمان ساخت، مقدارهای VITE، سایت Nginx و تاریخ انقضای گواهی، `CABINET_*` ربات (رمزها ماسک)، چک زنده. کد 502/504 یعنی ربات بالا نیست یا روی `remnawave-network` نیست؛ 404 یعنی `CABINET_ENABLED` فعال نیست یا ربات بعد از تغییر `.env` دوباره ساخته نشده. `--cabinet` |
+| Update & rebuild | `git pull --ff-only` و ساخت دوباره، یا فقط ساخت دوباره. فایل‌های منتشرشده فقط بعد از موفق بودن ساخت جایگزین می‌شوند؛ اگر ساخت شکست بخورد سایت همان‌طور که بود می‌ماند. |
+| Branding & bot username | تغییر مقدارهای VITE و ساخت دوباره. (نام و لوگو را ربات هم از پنل ادمین می‌خواند.) |
+| Nginx site & SSL | ساخت یا تغییر سایت، چاپ سرور بلاک برای Nginx دیگر، حذف سایت. |
+| Bot settings | نمایش `CABINET_*`، اعمال دوباره، رمز JWT جدید (همه‌ی کاربران خارج می‌شوند). |
+| Remove | حذف سرور بلاک و گواهی، حذف فایل‌های منتشرشده؛ پوشه‌ی سورس فقط با تأیید. |
+
+**ایمنی تغییرات Nginx:** هر تغییر بین دو مارکر `# >>> server-setup bedolaga … >>>` است، قبلش از `nginx.conf` و compose کپی گرفته می‌شود، در کانتینر موقت با `nginx -t` تست می‌شود، و در صورت خطا فایل‌ها برگردانده می‌شوند. آدرس ربات هنگام درخواست resolve می‌شود (`resolver 127.0.0.11`)، پس اگر کانتینر ربات خاموش باشد Nginx پنل بالا می‌آید و فقط `/api` خطای 502 می‌دهد.
+
+
+### روش اعتبارسنجی گواهی دامنه
+
+تا نسخه ۲.۵ گواهی دامنه فقط با `--alpn --tlsport 8443` (دستور مستندات Remnawave) گرفته می‌شد. مرجع صدور گواهی (CA) اعتبارسنجی TLS-ALPN را فقط روی پورت **۴۴۳** انجام می‌دهد؛ پس این روش فقط وقتی کار می‌کند که ۴۴۳ به پورت ۸۴۴۳ برسد. از نسخه ۲.۶.۰ سه حالت هست:
+
+| حالت | رفتار |
+|---|---|
+| `auto` (پیش‌فرض) | اول `http-01` روی پورت **۸۰**؛ اگر پورت ۸۰ اشغال بود یا شکست خورد، `TLS-ALPN` روی ۸۴۴۳. فقط یکی از دو پورت باید آزاد باشد. |
+| `http` | فقط `http-01` روی ۸۰ (با `socat`)؛ همه‌ی CAها پشتیبانی می‌کنند و قابل‌اتکاترین است. |
+| `alpn` | رفتار قدیمی: فقط ۸۴۴۳. |
+
+- UFW: در `auto` هر دو پورت (۸۰ و ۸۴۴۳) پیشنهاد باز شدن می‌شوند؛ در `http` فقط ۸۰؛ در `alpn` فقط ۸۴۴۳.
+- تمدید خودکار همان روشی را که گواهی با آن صادر شده تکرار می‌کند (acme.sh آن را ذخیره می‌کند). برای عوض کردن روش یک گواهی موجود، همان را دوباره صادر کنید.
+- گواهی **IP** به این تنظیم کاری ندارد و همیشه `http-01` روی ۸۰ است.
+- تنظیم در `/etc/server-setup/main.conf` (کلید `acme_mode`) ذخیره می‌شود؛ متغیر محیطی `ACME_MODE` بر آن مقدم است.
+- **روی سرور واقعی تست نشده:** اگر قبلاً گواهی با ۸۴۴۳ مشکل داشت، حالت `http` یا `auto` را امتحان کنید و خروجی `--doctor` را ببینید.
+
+### SSL برای IP
+
+از ژانویه ۲۰۲۶ Let's Encrypt برای **آدرس IP** هم گواهی می‌دهد. ابزار در هر جایی که گواهی لازم است می‌پرسد: **دامنه** (پیشنهادی) یا **IP همین سرور**. با IP:
+
+| موضوع | رفتار |
+|---|---|
+| CA و پروفایل | فقط Let's Encrypt، پروفایل `shortlived` (`--server letsencrypt --certificate-profile shortlived`). |
+| اعتبار و تمدید | حدود **۶ روز**؛ acme.sh با `--days 3` هر ۳-۴ روز تمدید می‌کند (cron روزانه). بعد از هر تمدید Nginx/نود ری‌لود/ری‌استارت می‌شود. |
+| اعتبارسنجی | `http-01` روی پورت **80** (با `socat`). پورت 80 باید آزاد و باز بماند. در UFW فقط 80 (و 443) باز می‌شود، نه 8443. (گواهی دامنه روش خودش را دارد: بخش بالا.) |
+| IP قابل قبول | IPv4 عمومی؛ بازه‌های خصوصی و رزرو (10/8، 172.16/12، 192.168/16، 127/8، CGNAT، 169.254/16 و ...) رد می‌شوند. IP پیشنهادی از اینترنت تشخیص داده می‌شود و می‌توانید عوضش کنید. اگر IP روی کارت شبکه نباشد (NAT) هشدار می‌دهد. |
+| acme.sh قدیمی | اگر `--certificate-profile` را نشناسد، `acme.sh --upgrade` اجرا می‌شود؛ اگر باز هم نشناخت متوقف می‌شود. |
+
+**Nginx پنل با IP:** مرورگر و کلاینت‌ها برای IP نام میزبان (SNI) نمی‌فرستند، پس سایت پنل `default_server` می‌شود و بلوک «رد کردن هر نام ناشناس» (پنل محافظت‌شده) **حذف** می‌شود: هر کس `https://IP/` را باز کند صفحه‌ی ورود پنل را می‌بیند. OCSP stapling هم برداشته می‌شود (گواهی IP ندارد). فقط **یک** سایت می‌تواند روی خود IP باشد؛ صفحه‌ی اشتراک، کابینت و webhook همیشه دامنه می‌خواهند و کنار آن کار می‌کنند.
+
+**نود با IP:** گواهی در `/opt/remnanode/tls` با IP در SAN ساخته می‌شود؛ کلاینت باید به خود IP وصل شود تا نام تطبیق کند.
+
+**وضعیت:** در «Domains & certificates» گواهی IP با عبارت «IP cert (short-lived)» و روزهای باقی‌مانده دیده می‌شود (کمتر از ۱ روز زرد، منقضی قرمز).
+
+
+---
+
+### Doctor و Dry-run
+
+#### Doctor (`--doctor`)
+
+یک گزارش **فقط‌خواندنی** از کل سرور (هیچ چیزی را تغییر نمی‌دهد و رازی چاپ نمی‌کند). هر خط `[ OK ]`، `[WARN]` یا `[FAIL]` است و زیر هر مشکل راه رفعش نوشته می‌شود.
+
+| بخش | چه چیزی را می‌بیند |
+|---|---|
+| System | بار CPU، رم و swap، دیسک و inode، ریبوت معلق، ساعت، سرویس‌های failed، OOM kill در ۷ روز |
+| Network | DNS، HTTPS به گیت‌هاب، IPv4 عمومی، IPv6 |
+| Docker | daemon، افزونه‌ی compose، source اپتِ اشتباه (404)، `daemon.json` معتبر، محدودیت اندازه‌ی لاگ کانتینرها، ایمیج‌های بی‌صاحب |
+| Containers | وضعیت هر کانتینر (unhealthy، crash loop، exited، تعداد ری‌استارت)، و نبودن کانتینرِ جزئی که پوشه‌اش نصب است |
+| Nginx | `nginx -t` روی کانتینر زنده، حالت سایت (محافظت‌شده / IP) |
+| Certificates | روزهای باقی‌مانده‌ی هر گواهی، cron تمدید، سرویس cron |
+| Domain names | A رکورد هر دامنه (پنل، اشتراک، کابینت، webhook، نود) در برابر IP این سرور |
+| Firewall and ports | UFW فعال، قفل نشدن SSH، پورت‌های عمومی، دیتابیس/Docker API بیرون‌مانده |
+| Services | ssh، docker، fail2ban، crowdsec، cron، chrony |
+| Logs | خطاهای journal و تلاش‌های ناموفق SSH در ۲۴ ساعت |
+| Backups, alerts, secrets | سن آخرین بکاپ، تایمر، کانال اعلان، مانیتور، مجوز ۶۰۰ فایل‌های حاوی رمز |
+
+```bash
+sudo server-setup --doctor            # روی صفحه
+sudo server-setup --doctor --save     # + ذخیره در /var/lib/server-setup/doctor-<زمان>.txt (بدون رنگ، مناسب پیوست گزارش باگ)
+sudo server-setup --doctor --offline  # بدون تست اینترنت و DNS
+```
+
+کد خروج: `0` همه‌چیز خوب، `1` فقط هشدار، `2` مشکل جدی (برای cron یا اسکریپت). در منو: **More ← Doctor**. وقتی باگی گزارش می‌دهید، خروجی `--doctor --save` را هم بفرستید.
+
+#### Dry-run (`--dry-run`)
+
+پیش‌نمایش: **هیچ مرحله‌ای اجرا نمی‌شود**، فقط فهرست می‌شود.
+
+```bash
+sudo server-setup --dry-run              # منو؛ تسک‌های نصب فقط مراحلشان را نشان می‌دهند
+sudo server-setup --dry-run --doctor     # دستورهای فقط‌خواندنی عادی اجرا می‌شوند
+```
+
+- مرحله‌های `run` (نصب Docker، پنل، Nginx + SSL، اشتراک، نود، دامنه‌ها، به‌روزرسانی سیستم، Full setup) فقط با `[dry-run] [3/8] …  (not executed)` نمایش داده می‌شوند. پرسش‌ها پرسیده می‌شوند (تا ببینید چه مسیری می‌رود) ولی خلاصه‌ی «نصب شد» و دنبال‌کردن لاگ نمایش داده نمی‌شود.
+- ذخیره‌ی تنظیمات (`cfg_set` / `cfg_del`) انجام نمی‌شود.
+- دستورهای تغییردهنده (`apt-get`، `dpkg`، `systemctl start/stop/restart/enable`، `ufw`، `docker run/exec/compose up…`، `sysctl -w`، `crontab`، `git clone`، ساخت کاربر، reboot) اگر بیرون از یک مرحله صدا زده شوند فقط چاپ می‌شوند؛ شکل فقط‌خواندنی‌شان (`ufw status`، `docker ps`، `systemctl is-active`…) عادی اجرا می‌شود.
+- در **منو** فقط تسک‌های نصب باز هستند (Update، Docker، Panel، Nginx، Subscription، Node، Domains، Full setup، System check، Doctor). بقیه‌ی آیتم‌ها (SSH، UFW، کلیدها، بک‌آپ، bedolaga و…) تنظیم را مستقیم عوض می‌کنند، پس در dry-run یک پیام «پیش‌نمایش ندارد» می‌دهند.
+- در **خط فرمان** فقط دستورهای فقط‌خواندنی کار می‌کنند (`--status`، `--doctor`، `--exposure`، `--checklist`، `--list-backups`، `--verify`، …). هر دستور دیگر (مثل `--restore`، `--update`) پیام «نمی‌شود پیش‌نمایش داد» می‌دهد و **هیچ کاری انجام نمی‌دهد**.
+- محدودیت صادقانه: نوشتن مستقیم فایل (`cp`، `mv`، `sed -i`، `>`) بیرون از مرحله‌ها محافظت نمی‌شود؛ به همین دلیل منوی dry-run محدود به تسک‌های بالاست. پوشه‌ی تنظیمات و لاگ خود ابزار ممکن است ساخته شود. dry-run جای تست روی یک VM را نمی‌گیرد.
+- متغیر محیطی `SS_DRY=1` همان `--dry-run` است.
 
 ---
 
@@ -592,6 +755,7 @@ sudo server-setup
 | آیتم | کار |
 |---|---|
 | **Run full setup** | آپدیت سیستم و نصب Docker با یک نمایش پیشرفت یکپارچه. |
+| **Doctor (full diagnosis)** | تشخیص فقط‌خواندنی کل سرور؛ توضیح در بخش «Doctor» پایین‌تر. |
 | **System check** | سیستم‌عامل، root، دیسک، رم، DNS، اینترنت، ساعت، ریبوت معلق، پورت‌های آزاد، وضعیت Docker؛ می‌گوید قبل از شروع چه چیزی را درست کنید. |
 | **Toolkit: install & update** | *Check for a new version*؛ *Install the new version* (دانلود، sha256 + syntax، کپی برگشت، ریستارت)؛ *Roll back*؛ *Set update source* (آدرس https و توکن در صورت خصوصی بودن)؛ *Install to the system* (فرمان `server-setup`)؛ *Toolkit information*. |
 | **View log** | آخرین خطوط `/var/log/server-setup.log`. |
@@ -609,6 +773,9 @@ sudo server-setup
 |---|---|
 | *(بدون دستور)* | منوی تعاملی |
 | `--help` / `--version` | راهنما / نسخه |
+| `--dry-run` | پیش‌نمایش (بدون اجرا)؛ همراه منو یا یک دستور فقط‌خواندنی |
+| `--doctor [--save] [--offline]` | تشخیص فقط‌خواندنی کل سرور؛ کد خروج 0/1/2 |
+| `--acme-mode [auto\|http\|alpn]` | روش اعتبارسنجی گواهی دامنه (بدون آرگومان: نمایش) |
 | `--install` | نصب فرمان `server-setup` در سیستم |
 | `--check-update` / `--self-update [--force] [--yes]` | بررسی / نصب نسخه جدید ابزار |
 | `--set-update-url URL` | ذخیره آدرس منبع |
@@ -642,6 +809,8 @@ sudo server-setup
 | `--reality-check HOST[:PORT]` | بررسی dest برای Reality |
 | `--fleet-status` | جدول وضعیت سرورها |
 | `--panel-nodes` | نودهای پنل (نیاز به توکن API) |
+| `--bedolaga` | وضعیت bedolaga-bot (پوشه، نسخه، کانتینرها، سلامت Web API) |
+| `--cabinet` | وضعیت کابینت وب (فایل‌ها، دامنه، سایت Nginx، چک زنده) |
 
 ---
 
@@ -657,11 +826,11 @@ sudo server-setup
 | `~/.config/server-setup/ui.conf` | تنظیمات ظاهر |
 
 **تنظیمات و رمزها** — `/etc/server-setup/` (پوشه 700، فایل‌ها 600):
-`backup.conf`، `backup.key`، `monitor.conf`، `notify.conf` (تلگرام و کانال‌ها)، `update.token`، `vpn.conf`، `panel-api.token`، `fleet.list`، `fleet_ed25519(.pub)`، `fail2ban.conf` (مقدارهای دستی Fail2ban)، `crowdsec.conf` (لیست سفید)، `ssh.conf` (مقدارهای دستی sshd)، `tune.conf` (پروفایل و مقدارهای دستی شبکه، هدف‌های پینگ).
+`backup.conf`، `backup.key`، `monitor.conf`، `notify.conf` (تلگرام و کانال‌ها)، `update.token`، `vpn.conf`، `panel-api.token`، `fleet.list`، `fleet_ed25519(.pub)`، `fail2ban.conf` (مقدارهای دستی Fail2ban)، `crowdsec.conf` (لیست سفید)، `ssh.conf` (مقدارهای دستی sshd)، `tune.conf` (پروفایل و مقدارهای دستی شبکه، هدف‌های پینگ)، `bedolaga.conf` (پوشه، مخزن و فایل compose ربات؛ مسیرها و دامنه‌ی کابینت و webhook).
 
 **وضعیت** — `/var/lib/server-setup/`: `monitor.state`، `monitor.log`، `backup.last`، `script-backups/`، `h2/` (فایل‌های محافظ تغییر و لیست allow-list)، `rollback/`، `removed/` (سطل).
 
-**Remnawave:** `/opt/remnawave` (پنل)، `/opt/remnawave/nginx`، `/opt/remnawave/subscription`، `/opt/remnanode` (نود، `tls/`)، `/opt/selfsteal` (سایت پوششی). **بکاپ‌ها:** `/var/backups/server-setup`.
+**bedolaga-bot:** `/opt/bedolaga-bot` (پیش‌فرض)، بکاپ‌ها `/var/lib/server-setup/bedolaga-backups`. **کابینت:** سورس `/opt/bedolaga-cabinet`، فایل‌های سرو‌شده `/srv/cabinet`؛ در `/opt/remnawave/nginx`: `bb_cabinet_*` و `bb_hooks_*` (گواهی‌ها)، `.bb-backup/` (نسخه‌ی قبل از آخرین تغییر). **Remnawave:** `/opt/remnawave` (پنل)، `/opt/remnawave/nginx`، `/opt/remnawave/subscription`، `/opt/remnanode` (نود، `tls/`)، `/opt/selfsteal` (سایت پوششی). **بکاپ‌ها:** `/var/backups/server-setup`.
 
 **تایمرهای systemd** (فقط وقتی خودتان فعال کنید): `server-setup-backup`، `server-setup-monitor`، `server-setup-report`، `server-setup-reboot`، و تایمر هفتگی پاک‌سازی Docker.
 
@@ -677,6 +846,9 @@ sudo server-setup
 | `SERVER_SETUP_ASCII=1` | فقط نمادهای ASCII (برای ترمینال‌های ساده) |
 | `SERVER_SETUP_BG=light\|dark` | تعیین زمینه روشن/تیره (به‌جای تشخیص خودکار) |
 | `SS_BASE`, `SS_TOKEN` | فقط برای `install.sh`: آدرس منبع و توکن |
+| `ACME_MODE=auto\|http\|alpn` | روش اعتبارسنجی گواهی دامنه (بر تنظیم ذخیره‌شده مقدم است) |
+| `SS_DRY=1` | مثل `--dry-run` |
+| `DR_OFFLINE=1` | مثل `--doctor --offline` |
 | `SERVER_SETUP_LOG`, `SERVER_SETUP_ETC`, `SERVER_SETUP_STATE`, `SERVER_SETUP_LIB`, `SERVER_SETUP_BIN`, `SERVER_SETUP_UNITS`, `SERVER_SETUP_RUN` | جابجایی مسیرها (برای تست یا نصب غیراستاندارد) |
 
 ---
@@ -710,7 +882,7 @@ sudo server-setup
 
 **روی مخزن خصوصی «Download failed».** توکن را ندادید یا مجوز Contents: Read-only ندارد یا به مخزن دیگری محدود است.
 
-**گواهی صادر نمی‌شود.** رکورد A دامنه باید به همین سرور اشاره کند و پورت‌های 443 و 8443 باز باشند (UFW و فایروال ابری).
+**گواهی صادر نمی‌شود.** برای دامنه: رکورد A باید به همین سرور اشاره کند و حداقل یکی از پورت‌های **80** یا **8443** باز و آزاد باشد (حالت پیش‌فرض `auto` اول 80 را امتحان می‌کند؛ CA فقط 80 و 443 را از بیرون می‌بیند). اگر با 8443 گیر کرد: `sudo server-setup --acme-mode http`. برای IP: پورت **80** باید باز و آزاد باشد (UFW و فایروال ابری). اول `sudo server-setup --doctor` را بزنید: DNS، پورت‌ها، UFW و cron تمدید را یک‌جا نشان می‌دهد.
 
 **پنل بعد از نصب مجدد به پایگاه‌داده وصل نمی‌شود.** volume قدیمی رمز قدیمی را دارد؛ یا volume را در حذف جزء با `--volumes` پاک کنید یا `.env` قبلی (`.bak`) را برگردانید.
 
@@ -730,6 +902,12 @@ sudo server-setup
 - **بخش‌هایی که بیشتر به محیط واقعی وابسته‌اند:** مدیریت چند سرور از راه دور (SSH)، آماده‌سازی نود از راه دور، API پنل (مسیرها بین نسخه‌ها فرق می‌کند)، CrowdSec، چک دسترسی از اینترنت (وابسته به سرویس check-host.net)، قالب Selfsteal با Nginx در Docker.
 - **پروفایل‌های سرعت** فقط مقدارهای معمول و شناخته‌شده‌ی کرنل را می‌گذارند؛ بهبود واقعی به مسیر شبکه، دیتاسنتر و پروتکل شما بستگی دارد و باید با «Latency monitor» و «Speed test» قبل و بعد اندازه بگیرید. هیچ تنظیمی جای انتخاب دیتاسنتر نزدیک به کاربر را نمی‌گیرد.
 - **منوهای دستی SSH / UFW / Fail2ban / CrowdSec** هر تغییر را اعتبارسنجی و در صورت خطا برگردانی می‌کنند، اما وابسته به نسخه‌ی ابزار روی سرور شما هستند (نام گزینه‌ها و خروجی `cscli`، `ufw`، `fail2ban-client` بین نسخه‌ها کمی فرق می‌کند).
+- **bedolaga-bot** روی Docker واقعی و سرور واقعی تست نشده (فقط با git/docker/curl جعلی). دامنه، DNS، گواهی و vhost وب‌هوک دستی است. پیش‌فرض مخزن فورک شماست (`shoreshvan`)؛ مخزن اصلی `BEDOLAGA-DEV/remnawave-bedolaga-telegram-bot` است و ممکن است کلیدها یا فایل‌های compose‌اش فرق کند.
+- **گواهی IP (Let's Encrypt shortlived)** فقط با acme.sh جعلی تست شده؛ روی سرور واقعی اول یک بار امتحان کنید و `acme.sh --list` را ببینید. تمدید ۶ روزه یعنی قطع طولانی cron یا بسته شدن پورت 80 می‌تواند به گواهی منقضی ختم شود.
+- **نصب Docker روی Debian/Ubuntu:** اگر از تلاش قبلی یک source اپت برای Docker با نام distro اشتباه (مثلاً `linux/ubuntu` روی Debian trixie) مانده باشد، `apt update` با 404 می‌شکست. از نسخه ۲.۴.۱ چنین فایل‌هایی قبل از نصب به `/var/lib/server-setup/docker-stale-repos/` منتقل می‌شوند (حذف نمی‌شوند).
+- **کابینت وب و سایت‌های Nginx** (کابینت و webhook) فقط با docker/git/curl/acme جعلی تست شده‌اند و `nginx -t` واقعی روی سرور شما اجرا می‌شود (قبل از اعمال، خودکار). ساخت Node روی سرور کم‌حافظه ممکن است شکست بخورد. تنظیم Domain در BotFather دستی است. اگر مخزن کابینت را فورک کرده‌اید، همان آدرس را در نصب بدهید.
+- **Doctor و Dry-run** فقط با دستورهای جعلی تست شده‌اند. Doctor فقط می‌خواند، ولی تشخیصش به خروجی ابزارهای سیستم (`ss`، `docker ps`، `systemctl`) وابسته است و روی توزیع/نسخه‌ی دیگر ممکن است یک خط را اشتباه سطح‌بندی کند. Dry-run مرحله‌ها و دستورهای رایج تغییردهنده را مهار می‌کند، نه هر نوشتن فایل (جزئیات در بخش Dry-run).
+- **روش اعتبارسنجی گواهی دامنه** (`auto`/`http`) روی acme.sh و CA واقعی تست نشده؛ فرض بر این است که پورت ۸۰ از اینترنت قابل دسترسی است و فایروال/ارائه‌دهنده آن را نبسته. در `auto` اگر روش اول شکست بخورد روش دوم امتحان می‌شود و خروجی acme.sh در لاگ می‌ماند.
 - **بلاک تورنت** با تطبیق رشته کار می‌کند و ترافیک رمزشده را نمی‌بیند.
 - **فقط Debian/Ubuntu** برای بیشتر بخش‌ها.
 - **اتصال‌ها و سایر چک‌ها** آستانه‌های پیش‌فرض عمومی‌اند؛ برای ترافیک سرور خودتان تنظیمشان کنید.
